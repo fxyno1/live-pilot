@@ -30,7 +30,10 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Any, Dict, List, Optional, Tuple
 
+from .agent_brain import AgentBrain, AgentTurnTrace, DEFAULT_BRAIN_MODEL, OllamaBrainClient
 from .app_handoff import WindowInfo
+from .app_index import AppIndex
+from .asr_engine import LocalASREngine
 from .assistant_local import Cancelled, Gate, LocalModel, Speech, check, instruction
 from .explorer_uia import ExplorerUiaWorker
 from .grounding import LocalFastGrounder
@@ -50,6 +53,7 @@ from .screen_agent import (
     parse_screen_command,
 )
 from .task_controller import UnifiedInputSubmitter
+from .tool_registry import ToolRegistry, build_default_tool_registry
 
 TRANSPARENT_KEY = "#010203"
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -110,6 +114,9 @@ class SkydiveOverlayApp:
         model: Optional[Any] = None,
         grounder: Optional[Any] = None,
         uia: Optional[Any] = None,
+        use_agent_brain: Optional[bool] = None,
+        asr_backend: str = "auto",
+        brain_model: str = DEFAULT_BRAIN_MODEL,
     ) -> None:
         self.root = root
         self.screen_w, self.screen_h = get_primary_screen_size()
@@ -122,7 +129,18 @@ class SkydiveOverlayApp:
         self.model = model if model is not None else LocalModel()
         self.grounder = grounder if grounder is not None else LocalFastGrounder()
         self.uia = uia if uia is not None else ExplorerUiaWorker()
-        self.voice: Optional[Speech] = None
+        self.app_index = AppIndex()
+        self.asr_backend = asr_backend
+        self.brain_model = brain_model
+        # Default to true model-driven Tool-Calling AgentBrain unless a caller injected a legacy mock model
+        self.use_agent_brain = (model is None) if use_agent_brain is None else bool(use_agent_brain)
+        self.brain_client: Optional[OllamaBrainClient] = (
+            OllamaBrainClient(model=brain_model) if self.use_agent_brain else None
+        )
+        self.tool_registry: Optional[ToolRegistry] = None
+        self.brain: Optional[AgentBrain] = None
+        self.agent_traces: List[AgentTurnTrace] = []
+        self.voice: Optional[Any] = None
         self.voice_lock = threading.Lock()
         self.pointer_tracker = PointerStateTracker()
         self.input_monitor = PhysicalInputMonitor(
@@ -147,6 +165,7 @@ class SkydiveOverlayApp:
         self.mic_stop: Optional[threading.Event] = None
         self.pending_matches: List[ScreenMatch] = []
         self.pending_window_choices: List[WindowInfo] = []
+        self.pending_show_choice = False
         self.pending_followups: Tuple[ScreenCommand, ...] = ()
         self.pending_kind = "click"
         self.last_point: Optional[Tuple[int, int]] = None
@@ -198,6 +217,26 @@ class SkydiveOverlayApp:
             get_exclude_hwnds=self._get_self_hwnds,
             is_user_idle=lambda: self.input_monitor.is_user_idle(),
         )
+        if self.use_agent_brain and self.brain_client is not None:
+            self.tool_registry = build_default_tool_registry(
+                app_index=self.app_index,
+                screen_agent=self.agent,
+                uia=self.uia,
+                grounder=self.grounder,
+                recent_actions_getter=lambda: list(self.action_history),
+                exclude_hwnds_getter=self._get_self_hwnds,
+                on_status=lambda lbl: self._cb_caption(lbl, "thinking"),
+                on_draft_preview=lambda draft, reason: self._cb_caption(f"{reason}\n{draft[:120]}", "waiting"),
+            )
+            self.brain = AgentBrain(
+                registry=self.tool_registry,
+                app_index=self.app_index,
+                llm_client=self.brain_client,
+                get_active_target=lambda: getattr(self.agent, "active_target", None),
+                get_exclude_hwnds=self._get_self_hwnds,
+                on_status=lambda lbl: self._cb_caption(lbl, "thinking"),
+                on_trace=self._on_brain_trace,
+            )
 
         if start_esc_listener:
             self.listener.start()
@@ -339,10 +378,19 @@ class SkydiveOverlayApp:
         ny = event.y_root - self._drag_origin[1]
         self.root.geometry(f"+{nx}+{ny}")
 
+    def _on_brain_trace(self, trace: AgentTurnTrace) -> None:
+        self.agent_traces.append(trace)
+        if len(self.agent_traces) > 50:
+            del self.agent_traces[:-50]
+
     def _warmup(self) -> None:
+        self.app_index.refresh_async()
         try:
-            self.model.warm()
-            self.ui_q.put(("caption", None, ("就绪（独立指针 · 物理鼠标可并行）", "idle")))
+            if self.brain_client is not None:
+                self.brain_client.warm()
+            else:
+                self.model.warm()
+            self.ui_q.put(("caption", None, ("就绪", "idle")))
         except Exception as err:
             self.ui_q.put(("caption", None, (f"模型未就绪：{err}", "waiting")))
 
@@ -478,7 +526,11 @@ class SkydiveOverlayApp:
                 self._draw_boxes(hits, numbered)
             elif kind == "caption":
                 msg, st = payload
-                if st != "thinking":
+                if st == "thinking":
+                    short = str(msg or "").strip()[:10]
+                    if short:
+                        self.state_lbl.configure(text=short)
+                else:
                     self._show_caption(msg, st)
                 self.dot_lbl.configure(fg=STATE_COLORS.get(st, "#34D399"))
             elif kind == "done":
@@ -619,7 +671,14 @@ class SkydiveOverlayApp:
                         followups = self.pending_followups
                         self.pending_window_choices = []
                         self.pending_followups = ()
-                        self.agent.bind_window(picked_win)
+                        if self.pending_show_choice:
+                            self.pending_show_choice = False
+                            out = self.agent.show_selected_window(picked_win, token)
+                            if not out.verified or not followups:
+                                self._record_outcome(raw, out)
+                                return
+                        else:
+                            self.agent.bind_window(picked_win)
                         if followups:
                             seq_cmd = ScreenCommand("sequence", raw=raw, steps=followups)
                             out = self.agent.run_command(seq_cmd, token, allow_control=self.allow_control, last_point=self.last_point)
@@ -649,12 +708,35 @@ class SkydiveOverlayApp:
             self.pending_matches = []
             self.pending_window_choices = []
             self.pending_followups = ()
+            if self.brain is not None and cmd.kind != "choice":
+                trace = self.brain.run_turn(raw, token)
+                check(token)
+                st_map = {
+                    "completed": "done",
+                    "stopped": "unverified",
+                    "limit": "stopped",
+                    "cancelled": "cancelled",
+                    "failed": "failed",
+                }
+                cap_st = "success" if trace.status == "completed" else ("waiting" if trace.status in ("stopped", "limit") else "failed")
+                if trace.final_message:
+                    self._cb_caption(trace.final_message, cap_st)
+                out = AgentOutcome(
+                    st_map.get(trace.status, "done"),
+                    trace.final_message,
+                    verified=(trace.status == "completed"),
+                    termination_reason=trace.termination_reason,
+                    elapsed_ms=trace.elapsed_ms,
+                )
+                self._record_outcome(raw, out)
+                return
             out = self.agent.run_command(cmd, token, allow_control=self.allow_control, last_point=self.last_point)
             check(token)
             self._record_outcome(raw, out)
             if out.status == "ambiguous":
                 self.pending_followups = out.remaining_steps
                 if out.window_choices:
+                    self.pending_show_choice = out.show_choice
                     self.pending_window_choices = list(out.window_choices)
                 else:
                     self.pending_matches = list(out.matches)
@@ -691,10 +773,17 @@ class SkydiveOverlayApp:
         self._show_caption("正在打开麦克风… 开口即可指挥整块屏幕", "thinking")
         threading.Thread(target=self._listen_loop, args=(stop,), daemon=True).start()
 
-    def _speech(self) -> Speech:
+    def _speech(self):
         with self.voice_lock:
             if self.voice is None:
-                self.voice = Speech()
+                try:
+                    self.voice = LocalASREngine(
+                        backend=self.asr_backend,
+                        hotwords_provider=lambda: self.app_index.dynamic_hotwords(exclude_hwnds=self._get_self_hwnds()),
+                    )
+                    self.voice.warmup()
+                except Exception:
+                    self.voice = Speech()
             return self.voice
 
     def _listen_loop(self, stop: threading.Event) -> None:
@@ -703,7 +792,9 @@ class SkydiveOverlayApp:
                 return None
             tok = self.gate.change()
             self._active_token = tok
-            self.ui_q.put(("caption", tok, ("听到了 · 旧任务已停", "thinking")))
+            if self.brain is not None:
+                threading.Thread(target=self.brain.snapshot_environment_on_speech_start, daemon=True).start()
+            self.ui_q.put(("caption", tok, ("听到了", "thinking")))
             return tok
 
         def on_finish(pcm: bytes, tok: Any):
@@ -782,16 +873,20 @@ class SkydiveOverlayApp:
             self.grounder.close()
         finally:
             try:
-                self.model.close()
+                if self.brain_client is not None:
+                    self.brain_client.close()
             finally:
                 try:
-                    self.overlay_win.destroy()
-                except Exception:
-                    pass
-                try:
-                    self.root.destroy()
-                except Exception:
-                    pass
+                    self.model.close()
+                finally:
+                    try:
+                        self.overlay_win.destroy()
+                    except Exception:
+                        pass
+                    try:
+                        self.root.destroy()
+                    except Exception:
+                        pass
 
 
 def main() -> None:

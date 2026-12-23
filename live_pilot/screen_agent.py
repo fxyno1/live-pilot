@@ -29,6 +29,7 @@ import io
 import os
 import re
 import time
+import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -765,6 +766,14 @@ def _parse_single_screen_clause(raw: str) -> Optional[ScreenCommand]:
         if txt:
             return ScreenCommand("type", text=txt, raw=raw)
 
+    m_open = re.fullmatch(r"(?:先|再)?(?:打开|启动|调出|唤起|显示窗口|切到前台)\s*(.{1,64})", s)
+    m_front = re.fullmatch(r"(?:把|将)?(.{1,64}?)(?:窗口)?(?:切到前台|带到前台|置前|调到前面|放到最前面)", s)
+    if m_open or m_front:
+        from .app_activation import app_name
+        name = app_name((m_front or m_open)[1])
+        if name and not re.search(r"文档|文件夹|[\\/:]|\.\w+$", name):
+            return ScreenCommand("open_app", target=name, raw=raw)
+
     m_sw = SWITCH_PREFIX.fullmatch(s)
     if m_sw:
         wn = m_sw.group(1).strip("「」『』《》\"'“”‘’ ")
@@ -816,6 +825,9 @@ def _parse_single_screen_clause(raw: str) -> Optional[ScreenCommand]:
     m_clk = _CLICK_RE.fullmatch(s)
     if m_clk:
         verb, tgt = m_clk.group(1), m_clk.group(2).strip("「」\"' 的")
+        if (tgt.startswith("桌面") or tgt.endswith("快捷方式")) and not verb.startswith("右键"):
+            from .app_activation import app_name
+            return ScreenCommand("open_app", target=app_name(tgt), raw=raw)
         if tgt.endswith("按钮") and len(tgt) > 2:
             tgt = tgt[:-2]
         if verb.startswith("双击"):
@@ -1458,6 +1470,7 @@ class AgentOutcome:
     system_mouse_injected: bool = False
     draft_text: str = ""
     window_choices: List[WindowInfo] = field(default_factory=list)
+    show_choice: bool = False
     remaining_steps: Tuple[ScreenCommand, ...] = ()
     termination_reason: str = ""
     elapsed_ms: float = 0.0
@@ -1861,24 +1874,75 @@ class ScreenAgent:
             termination_reason="no_verified_effect", elapsed_ms=elapsed,
         )
 
-    def _run_switch_window(self, query: str, token: Any) -> AgentOutcome:
+    def show_selected_window(self, win: WindowInfo, token: Any) -> AgentOutcome:
+        from .app_activation import show_window
+        label = win.display_app_name or win.title
+        if not show_window(win, token):
+            msg = f"找到「{label}」，但未能确认它已到前台，已停止后续操作"
+            self.on_caption(msg, "waiting")
+            return AgentOutcome("blocked", msg, termination_reason="foreground_unconfirmed")
+        check(token)
+        self.bind_window(win)
+        msg = f"已将「{label}」带到前台"
+        self.on_caption(msg, "success")
+        return AgentOutcome("switched", msg, verified=True, target_hwnd=win.hwnd, target_pid=win.pid)
+
+    def _run_switch_window(self, query: str, token: Any, *, show=False) -> AgentOutcome:
         check(token)
         ex_hwnds = set(self.get_exclude_hwnds())
-        wins = (
-            self.window_enumerator()
-            if self.window_enumerator is not None
-            else enumerate_work_windows(exclude_hwnds=ex_hwnds, include_minimized=True)
-        )
-        w_res = resolve_open_window(query, wins, exclude_pids={os.getpid()}, exclude_hwnds=ex_hwnds)
+        def resolve():
+            check(token)
+            wins = (self.window_enumerator() if self.window_enumerator is not None
+                    else enumerate_work_windows(exclude_hwnds=ex_hwnds, include_minimized=True))
+            return resolve_open_window(query, wins, exclude_pids={os.getpid()}, exclude_hwnds=ex_hwnds)
+
+        w_res = resolve()
+        if w_res.status == "not_found" or w_res.reason.startswith(("tier_3:", "tier_4:")):
+            from .app_activation import find_installed, launch_installed, window_name
+            self.on_caption(f"正在搜索已安装应用「{query}」", "thinking")
+            try:
+                apps = find_installed(query)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                apps = {}
+            check(token)
+            if len(apps) == 1:
+                matched = next(iter(apps.values()))
+                self.on_caption(f"「{query}」匹配到「{matched}」", "thinking")
+                query = window_name(matched)
+            w_res = resolve()
+            if w_res.status == "not_found":
+                reason = ""
+                if not show:
+                    reason = f"未找到运行中的「{query}」，可说“打开{query}”"
+                elif len(apps) > 1:
+                    reason = "请说出完整名称：" + "、".join(list(apps.values())[:5])
+                elif not apps:
+                    reason = f"未找到窗口或已安装应用「{query}」"
+                elif not launch_installed(next(iter(apps)), token):
+                    reason = f"Windows 未能启动「{query}」"
+                else:
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        token.wait(0.2)
+                        w_res = resolve()
+                        if w_res.status != "not_found":
+                            break
+                    if w_res.status == "not_found":
+                        reason = f"已请求启动「{query}」，尚未找到对应窗口"
+                if reason:
+                    self.on_caption(reason, "waiting")
+                    return AgentOutcome("failed", reason, termination_reason="app_unconfirmed")
         if w_res.status == "ambiguous":
-            names = " / ".join(f"{i}.{w.display_app_name or w.title[:16]}" for i, w in enumerate(w_res.choices, 1))
+            names = " / ".join(f"{i}.{w.title[:26] or w.display_app_name}" for i, w in enumerate(w_res.choices, 1))
             msg = f"找到 {len(w_res.choices)} 个「{query}」窗口（{names}），请说「选 1」或编号"
             self.on_caption(msg, "waiting")
-            return AgentOutcome("ambiguous", msg, window_choices=list(w_res.choices))
+            return AgentOutcome("ambiguous", msg, window_choices=list(w_res.choices), show_choice=show)
         if w_res.status in ("blocked", "not_found") or w_res.window is None:
             msg = w_res.reason or f"未找到已打开的「{query}」窗口"
             self.on_caption(msg, "failed")
             return AgentOutcome("failed", msg, termination_reason=w_res.status)
+        if show:
+            return self.show_selected_window(w_res.window, token)
         snap = self.bind_window(w_res.window)
         label = (snap.display_app_name if snap else w_res.window.title) or w_res.window.title
         msg = f"已定向绑定窗口「{label}」（不抢焦点、未动系统鼠标）"
@@ -2046,6 +2110,11 @@ class ScreenAgent:
         last_point: Optional[Tuple[int, int]] = None,
     ) -> AgentOutcome:
         check(token)
+
+        if cmd.kind == "open_app":
+            if not allow_control:
+                return AgentOutcome("blocked", "当前仅指路，未打开应用")
+            return self._run_switch_window(cmd.target, token, show=True)
 
         if cmd.kind == "switch_window":
             return self._run_switch_window(cmd.target, token)

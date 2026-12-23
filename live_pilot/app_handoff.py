@@ -230,7 +230,9 @@ def resolve_open_window(
     q_norm = _normalize_window_query(query)
     if not q_norm:
         return WindowResolution("not_found", reason="未指定要切换的窗口或应用名称")
+    from .app_activation import key
     q_cf = q_norm.casefold()
+    q_key = key(q_norm)
     if q_cf in {"pilot", "live pilot", "livepilot", "助手", "你自己", "自己", "当前窗口"}:
         return WindowResolution("blocked", reason="不能把 Live Pilot 自身或临时弹窗作为操作目标")
 
@@ -257,7 +259,7 @@ def resolve_open_window(
     # Check if query maps to a known app alias
     matched_alias = None
     for aliases, cat, disp, exes in _APP_ALIASES:
-        if q_cf in aliases or q_cf == disp.casefold():
+        if q_key in {key(n) for n in (*aliases, disp)}:
             matched_alias = (aliases, cat, disp, set(exes))
             break
 
@@ -280,6 +282,9 @@ def resolve_open_window(
         exe_stem = Path(exe_cf).stem if exe_cf else ""
         disp_cf = (w.display_app_name or "").strip().casefold()
 
+        if matched_alias is None and q_key and q_key in (key(exe_stem), key(disp_cf)):
+            _add(0, w)
+            continue
         if matched_alias is None and t_cf == q_cf:
             _add(0, w)
             continue
