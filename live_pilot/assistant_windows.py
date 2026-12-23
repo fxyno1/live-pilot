@@ -10,6 +10,7 @@ import re
 from typing import Optional
 from PIL import Image
 
+from .app_handoff import enumerate_work_windows, get_process_image_info
 from .assistant_local import check
 from .doc_actions import (
     DocumentContent,
@@ -38,6 +39,9 @@ class Target:
     pid: int
     title: str
     cls: str
+    exe_name: str = ""
+    app_category: str = ""
+    display_app_name: str = ""
 
 
 def field(fn, hwnd):
@@ -47,25 +51,18 @@ def field(fn, hwnd):
 
 
 def windows():
-    result = []
-
-    @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
-    def visit(hwnd, _):
-        if not u.IsWindowVisible(hwnd) or u.GetWindowLongW(hwnd, -20) & 0x80:
-            return True
-        pid = get_window_pid(hwnd)
-        name = field(u.GetWindowTextW, hwnd)
-        cls = field(u.GetClassNameW, hwnd)
-        if pid and pid != os.getpid() and name and name not in {"PopupHost", "Windows 输入体验", "Microsoft Text Input Application"} and cls not in {
-            "Progman", "WorkerW", "Shell_TrayWnd", "ConsoleWindowClass",
-            "CASCADIA_HOSTING_WINDOW_CLASS", "VirtualConsoleClass", "SysShadow",
-            "Xaml_WindowedPopupClass", "Windows.UI.Input.InputSite.WindowClass", "NotifyIconOverflowWindow",
-        }:
-            result.append(Target(hwnd, pid, name, cls))
-        return True
-
-    u.EnumWindows(visit, 0)
-    return result
+    return [
+        Target(
+            wi.hwnd,
+            wi.pid,
+            wi.title,
+            wi.cls,
+            exe_name=wi.exe_name,
+            app_category=wi.app_category,
+            display_app_name=wi.display_app_name,
+        )
+        for wi in enumerate_work_windows(include_minimized=False)
+    ]
 
 
 def active(t):
@@ -289,6 +286,8 @@ class ControlActionError(RuntimeError):
     def __init__(self, message: str, result: dict):
         super().__init__(message)
         self.uia_code = result.get("error", "unknown")
+        self.outcome_unknown = bool(result.get("outcome_unknown", False))
+        self.uia_result = dict(result)
 
 
 class BackgroundWindowActions:
@@ -387,6 +386,10 @@ class BackgroundWindowActions:
             raise RuntimeError("急停监听不可用，已停止")
         if not u.IsWindow(t.hwnd) or get_window_pid(t.hwnd) != t.pid or field(u.GetClassNameW, t.hwnd) != t.cls:
             raise RuntimeError("目标窗口已关闭或被替换，请重新选择")
+        if t.exe_name:
+            live_exe, _ = get_process_image_info(t.pid)
+            if live_exe and live_exe != t.exe_name.lower():
+                raise RuntimeError("目标进程身份已变化，已停止")
         # Yield to user if they are actively clicking/dragging inside this exact window!
         if any(u.GetAsyncKeyState(k) & 0x8000 for k in (1, 2)):
             pos = w.POINT()
@@ -395,6 +398,11 @@ class BackgroundWindowActions:
                 root = int(u.GetAncestor(hit, 2) or hit or 0) if hit else 0
                 if root == t.hwnd:
                     raise RuntimeError("检测到你正在操作该窗口，已让出控制")
+
+    def _binding_kw(self) -> dict:
+        if isinstance(self.uia, ExplorerUiaWorker):
+            return {"expected_class": self.t.cls, "expected_exe": self.t.exe_name}
+        return {}
 
     def _locate_ocr_fallback(self, name: str):
         cap = self.viewer.capture_frame()
@@ -529,7 +537,8 @@ class BackgroundWindowActions:
         op, val = action.op, action.value
 
         if op in ("open_document", "open_selected", "open_folder", "click_item", "click"):
-            snap = self.uia.inspect_explorer(self.t.hwnd, self.t.pid)
+            bkw = self._binding_kw()
+            snap = self.uia.inspect_explorer(self.t.hwnd, self.t.pid, **bkw)
             if snap.ok and snap.is_explorer:
                 root_dir = self.auth_root or snap.folder_path
                 if not self.auth_root:
@@ -544,7 +553,7 @@ class BackgroundWindowActions:
                     mode=res_mode,
                 )
                 if op == "click" and res.status == "not_found":
-                    inv = self.gate.run(token, lambda: self.uia.invoke_control(self.t.hwnd, self.t.pid, val))
+                    inv = self.gate.run(token, lambda: self.uia.invoke_control(self.t.hwnd, self.t.pid, val, **bkw))
                     if inv.get("ok"):
                         cs = inv.get("client_size")
                         src_sz = (int(cs[0]), int(cs[1])) if isinstance(cs, list) and len(cs) == 2 else snap.client_size
@@ -579,10 +588,10 @@ class BackgroundWindowActions:
 
             # Non-Explorer window: UIA Invoke / Select / Toggle ONLY (never falls back to SendInput!)
             if op in ("open_document", "open_selected", "open_folder", "click_item"):
-                msg = "当前选定窗口不是资源管理器文件夹，请在「操作窗口」中选择一个文件夹窗口"
+                msg = "当前选定窗口不是资源管理器文件夹，如需操作文件请先说「切到文件资源管理器」"
                 self._emit_pointer("failed", "需选择文件夹窗口")
                 raise ValueError(msg)
-            inv = self.gate.run(token, lambda: self.uia.invoke_control(self.t.hwnd, self.t.pid, val))
+            inv = self.gate.run(token, lambda: self.uia.invoke_control(self.t.hwnd, self.t.pid, val, **bkw))
             if not inv.get("ok"):
                 msg = f"后台独立模式不支持点击「{val}」：{inv.get('error', 'unknown')}（未动你的鼠标）"
                 self._emit_pointer("failed", msg[:24])
@@ -594,10 +603,11 @@ class BackgroundWindowActions:
             return {"status": "invoked", "control": val, "uia": inv}
 
         if op == "scroll":
+            bkw = self._binding_kw()
             def _do_scroll():
                 check(token)
                 self.guard_window_alive()
-                return self.uia.scroll(self.t.hwnd, self.t.pid, val)
+                return self.uia.scroll(self.t.hwnd, self.t.pid, val, **bkw)
 
             sr = self.gate.run(token, _do_scroll)
             if not sr.get("ok"):
@@ -608,19 +618,37 @@ class BackgroundWindowActions:
             return {"status": "scrolled", "direction": val, "uia": sr}
 
         if op == "type":
-            self.ask(token, "在目标控件后台写入以下文字（通过 UIA ValuePattern，不抢焦点）\n\n" + val, None)
+            bkw = self._binding_kw()
+            if isinstance(self.uia, ExplorerUiaWorker):
+                bkw["no_overwrite"] = True
+            self.ask(token, f"在「{self.t.title[:40]}」目标输入框通过 UIA 安全填入以下文字（不抢焦点、不覆盖已有内容、不自动发送、不按回车）：\n\n{val}", None)
             def _do_val():
                 check(token)
                 self.guard_window_alive()
-                return self.uia.set_value(self.t.hwnd, self.t.pid, val)
+                return self.uia.set_value(self.t.hwnd, self.t.pid, val, **bkw)
 
             vr = self.gate.run(token, _do_val)
             if not vr.get("ok"):
-                msg = f"后台独立模式不支持向此控件写入：{vr.get('error', 'unknown')}（未动你的鼠标）"
+                err_code = vr.get("error", "unknown")
+                if err_code == "uia_target_not_empty":
+                    msg = f"目标输入框已有内容（{vr.get('existing_len', 0)} 字），为避免覆盖未写入"
+                elif err_code == "uia_value_target_ambiguous":
+                    msg = "检测到多个可写输入框，无法唯一确定安全写入目标"
+                elif vr.get("outcome_unknown"):
+                    msg = "UIA 写入结果未知，已停止且不会重试或改用键盘输入"
+                else:
+                    msg = f"后台独立模式不支持向此控件安全写入：{err_code}（未动你的鼠标）"
                 self._emit_pointer("failed", msg[:24])
-                raise RuntimeError(msg)
-            self._emit_pointer("success", "已后台写入")
-            return {"status": "typed_uia", "verified": bool(vr.get("verified")), "uia": vr}
+                raise ControlActionError(msg, vr)
+            cs = vr.get("client_size")
+            src_sz = (int(cs[0]), int(cs[1])) if isinstance(cs, list) and len(cs) == 2 else None
+            bc, bs = self._rescale_bbox_to_local_client(vr.get("bbox_client"), src_sz)
+            verified = bool(vr.get("verified"))
+            if verified:
+                self._emit_pointer("success", "已通过 UIA 安全填入（未发送）", bbox_client=bc, bbox_screen=bs)
+                return {"status": "typed_uia", "verified": True, "filled": True, "sent": False, "uia": vr}
+            self._emit_pointer("waiting", "已写入但未核验（未重试）", bbox_client=bc, bbox_screen=bs)
+            return {"status": "typed_uia_unverified", "verified": False, "filled": True, "sent": False, "uia": vr}
 
         if op in ("key", "icon"):
             msg = f"后台独立模式不支持{'全局按键' if op == 'key' else '图标坐标点击'}（未动你的鼠标，请使用明确的文档/控件名称）"

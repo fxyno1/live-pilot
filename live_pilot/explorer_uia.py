@@ -12,6 +12,7 @@ Operates strictly on the bound `(hwnd, pid)` in the **background** WITHOUT:
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .doc_actions import ExplorerItem
 
 _WORKER_PS_PATH = Path(__file__).with_name("explorer_uia_worker.ps1")
+_READ_ONLY_CMDS = frozenset({"inspect_explorer", "uia_inspect_window", "uia_find_text"})
 
 
 @dataclass(frozen=True)
@@ -78,27 +80,76 @@ class ExplorerUiaWorker:
             raise RuntimeError(f"UIA/Explorer 不可用: {ready}")
         self._proc = proc
 
-    def call(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _read_line_with_timeout(self, proc: subprocess.Popen[str], timeout_s: float) -> str:
+        assert proc.stdout is not None
+        box: queue.SimpleQueue[Any] = queue.SimpleQueue()
+
+        def _reader() -> None:
+            try:
+                box.put(proc.stdout.readline())
+            except Exception as exc:
+                box.put(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            item = box.get(timeout=max(0.5, float(timeout_s)))
+        except queue.Empty:
+            raise TimeoutError("uia_worker_timeout")
+        if isinstance(item, Exception):
+            raise item
+        return str(item or "")
+
+    def call(self, payload: Dict[str, Any], *, timeout_s: float = 8.0) -> Dict[str, Any]:
+        cmd = str(payload.get("cmd", ""))
+        is_read_only = cmd in _READ_ONLY_CMDS
+        max_attempts = 2 if is_read_only else 1
         req_line = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(max_attempts):
                 self._ensure_started_locked()
                 assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                proc = self._proc
+                wrote = False
                 try:
-                    self._proc.stdin.write(req_line)
-                    self._proc.stdin.flush()
-                    resp_line = self._proc.stdout.readline()
+                    proc.stdin.write(req_line)
+                    proc.stdin.flush()
+                    wrote = True
+                    resp_line = self._read_line_with_timeout(proc, timeout_s)
                     if not resp_line:
                         raise RuntimeError("UIA/Explorer worker closed stdout")
                     return json.loads(resp_line)
-                except Exception:
+                except TimeoutError:
                     self._close_locked()
-                    if attempt == 1:
-                        raise
+                    if is_read_only:
+                        if attempt + 1 < max_attempts:
+                            continue
+                        return {"ok": False, "error": "uia_worker_timeout"}
+                    # NEVER retry a mutating UIA operation whose outcome is unknown!
+                    return {"ok": False, "error": "uia_worker_timeout", "outcome_unknown": wrote}
+                except Exception as exc:
+                    self._close_locked()
+                    if is_read_only and attempt + 1 < max_attempts:
+                        continue
+                    if not is_read_only and wrote:
+                        return {"ok": False, "error": "uia_worker_unknown", "outcome_unknown": True, "detail": str(exc)[:160]}
+                    raise
         raise RuntimeError("UIA/Explorer worker unreachable")
 
-    def inspect_explorer(self, hwnd: int, pid: int) -> ExplorerSnapshot:
-        res = self.call({"cmd": "inspect_explorer", "hwnd": int(hwnd), "pid": int(pid)})
+    @staticmethod
+    def _with_binding(payload: Dict[str, Any], *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
+        if expected_class:
+            payload["expected_class"] = expected_class
+        if expected_exe:
+            payload["expected_exe"] = expected_exe
+        return payload
+
+    def inspect_explorer(self, hwnd: int, pid: int, *, expected_class: str = "", expected_exe: str = "") -> ExplorerSnapshot:
+        res = self.call(self._with_binding(
+            {"cmd": "inspect_explorer", "hwnd": int(hwnd), "pid": int(pid)},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
         if not res.get("ok"):
             return ExplorerSnapshot(
                 ok=False,
@@ -134,29 +185,66 @@ class ExplorerUiaWorker:
             client_size=(int(cs[0]), int(cs[1])) if isinstance(cs, list) and len(cs) == 2 else None,
         )
 
-    def select_item(self, hwnd: int, pid: int, name: str, stem: str = "") -> Dict[str, Any]:
-        return self.call({"cmd": "uia_select_item", "hwnd": int(hwnd), "pid": int(pid), "name": name, "stem": stem})
+    def select_item(self, hwnd: int, pid: int, name: str, stem: str = "", *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
+        return self.call(self._with_binding(
+            {"cmd": "uia_select_item", "hwnd": int(hwnd), "pid": int(pid), "name": name, "stem": stem},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
-    def invoke_control(self, hwnd: int, pid: int, name: str) -> Dict[str, Any]:
-        return self.call({"cmd": "uia_invoke_control", "hwnd": int(hwnd), "pid": int(pid), "name": name})
+    def invoke_control(self, hwnd: int, pid: int, name: str, *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
+        return self.call(self._with_binding(
+            {"cmd": "uia_invoke_control", "hwnd": int(hwnd), "pid": int(pid), "name": name},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
-    def scroll(self, hwnd: int, pid: int, direction: str) -> Dict[str, Any]:
+    def scroll(self, hwnd: int, pid: int, direction: str, *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
         dir_tok = "up" if direction in ("上", "up") else "down"
-        return self.call({"cmd": "uia_scroll", "hwnd": int(hwnd), "pid": int(pid), "direction": dir_tok})
+        return self.call(self._with_binding(
+            {"cmd": "uia_scroll", "hwnd": int(hwnd), "pid": int(pid), "direction": dir_tok},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
-    def set_value(self, hwnd: int, pid: int, value: str) -> Dict[str, Any]:
-        return self.call({"cmd": "uia_set_value", "hwnd": int(hwnd), "pid": int(pid), "value": value})
+    def set_value(
+        self,
+        hwnd: int,
+        pid: int,
+        value: str,
+        *,
+        no_overwrite: bool = True,
+        expected_class: str = "",
+        expected_exe: str = "",
+    ) -> Dict[str, Any]:
+        return self.call(self._with_binding(
+            {"cmd": "uia_set_value", "hwnd": int(hwnd), "pid": int(pid), "value": value, "no_overwrite": bool(no_overwrite)},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
-    def navigate_explorer(self, hwnd: int, pid: int, path: str) -> Dict[str, Any]:
-        return self.call({"cmd": "explorer_navigate", "hwnd": int(hwnd), "pid": int(pid), "path": path})
+    def navigate_explorer(self, hwnd: int, pid: int, path: str, *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
+        return self.call(self._with_binding(
+            {"cmd": "explorer_navigate", "hwnd": int(hwnd), "pid": int(pid), "path": path},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
-    def find_text(self, hwnd: int, pid: int, query: str) -> Dict[str, Any]:
+    def find_text(self, hwnd: int, pid: int, query: str, *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
         """Locate text inside an editor/browser via UIA TextPattern + ScrollIntoView."""
-        return self.call({"cmd": "uia_find_text", "hwnd": int(hwnd), "pid": int(pid), "query": query})
+        return self.call(self._with_binding(
+            {"cmd": "uia_find_text", "hwnd": int(hwnd), "pid": int(pid), "query": query},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
-    def inspect_window(self, hwnd: int, pid: int, query: str = "") -> Dict[str, Any]:
-        """Inspect UIA state (editable text, focus, scrollability, optional control bbox)."""
-        return self.call({"cmd": "uia_inspect_window", "hwnd": int(hwnd), "pid": int(pid), "query": query})
+    def inspect_window(self, hwnd: int, pid: int, query: str = "", *, expected_class: str = "", expected_exe: str = "") -> Dict[str, Any]:
+        """Inspect UIA state (editable text, control clues, scrollability, optional control bbox)."""
+        return self.call(self._with_binding(
+            {"cmd": "uia_inspect_window", "hwnd": int(hwnd), "pid": int(pid), "query": query},
+            expected_class=expected_class,
+            expected_exe=expected_exe,
+        ))
 
     def _close_locked(self) -> None:
         proc = self._proc
@@ -174,6 +262,10 @@ class ExplorerUiaWorker:
             proc.wait(timeout=1.5)
         except Exception:
             proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
         for s in (proc.stdout, proc.stderr):
             if s is not None:
                 try:

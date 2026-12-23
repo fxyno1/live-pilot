@@ -15,8 +15,20 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .app_handoff import WindowInfo
-from .assistant_local import Action, Cancelled, Gate, LocalModel, SENSITIVITY, Speech, check, instruction
+from .app_handoff import WindowInfo, classify_app
+from .assistant_local import (
+    Action,
+    AppContext,
+    Cancelled,
+    Gate,
+    LocalModel,
+    SENSITIVITY,
+    Speech,
+    check,
+    explicit_switch_plan,
+    instruction,
+    validate_plan_for_target,
+)
 from .assistant_windows import BackgroundWindowActions, Target, windows
 from .doc_actions import DocumentContent, ExplorerItem, parse_choice_index
 from .explorer_uia import ExplorerUiaWorker
@@ -114,6 +126,7 @@ class App:
             on_folder_changed=self._on_folder_changed,
             on_target_rebound=self._on_target_rebound,
             on_status=lambda s: self.post(self.status, s),
+            on_draft_ready=self._display_draft,
         )
         self.mic = None
         self.mic_mode = "轻声"
@@ -121,8 +134,10 @@ class App:
         self.target = None
         self.auth_root = ""
         self.pending_choices = None  # (choices_tuple, mode, auth_root)
+        self.pending_choice_kind = ""  # "explorer" | "window"
         self.pending_followups = []  # remaining steps after disambiguation
         self.last_opened_doc: DocumentContent | None = None
+        self._active_confirm_title = ""
         self.overlay_enabled = tk.BooleanVar(value=True)
         self.overlay = PilotOverlay(
             self.root,
@@ -170,7 +185,7 @@ class App:
         tk.Label(line, text="当前对象", bg=BG, fg=QUIET, font=(FONT, 9)).pack(side="left", padx=(0, 8))
         self.combo = ttk.Combobox(line, state="readonly", font=(FONT, 9))
         self.combo.pack(side="left", fill="x", expand=True)
-        self.combo.bind("<<ComboboxSelected>>", lambda _: self.choose())
+        self.combo.bind("<<ComboboxSelected>>", lambda _: self.choose(is_manual=True))
         button(line, "刷新", lambda: self.refresh(auto_bind_last=False)).pack(side="left", padx=(6, 0))
         self.demo_btn = button(line, "体验演示", self.demo, "#d7ebe6", TEAL)
         self.demo_btn.pack(side="left", padx=(6, 0))
@@ -287,12 +302,56 @@ class App:
         doc_scroll.config(command=self.doc_text.yview)
         self.tabs.add(viewer_frame, text="文档查看器")
 
+        # Tab 3: Chat / message draft preview (never overwrites scratchpad, never auto-sends)
+        draft_frame = tk.Frame(self.tabs, bg="white", padx=12, pady=10)
+        self.draft_target_label = tk.Label(draft_frame, text="消息草稿（未发送）", font=(FONT, 10, "bold"), fg=INK, bg="white", anchor="w")
+        self.draft_target_label.pack(fill="x", pady=(0, 4))
+        self.draft_status_label = tk.Label(
+            draft_frame, text="当目标应用不支持后台安全填入或输入框已有内容时，草稿会保留在此处供预览和手动复制。",
+            font=(FONT, 8), fg=TEAL, bg="#f0fdfa", anchor="w", justify="left", padx=6, pady=4,
+        )
+        self.draft_status_label.pack(fill="x", pady=(0, 6))
+        self.draft_status_label.bind("<Configure>", lambda e: self.draft_status_label.configure(wraplength=max(180, e.width - 14)))
+        draft_scroll = tk.Scrollbar(draft_frame)
+        draft_scroll.pack(side="right", fill="y")
+        self.draft_preview_text = tk.Text(
+            draft_frame, font=(FONT, 10), fg=INK, bg="#fcfdfd", relief="flat",
+            wrap="char", state="disabled", yscrollcommand=draft_scroll.set, spacing2=3, spacing3=3,
+        )
+        self.draft_preview_text.pack(fill="both", expand=True)
+        draft_scroll.config(command=self.draft_preview_text.yview)
+        self.tabs.add(draft_frame, text="消息草稿")
+
+    def _target_from_window_info(self, win: WindowInfo) -> Target:
+        cat = win.app_category
+        disp = win.display_app_name
+        if not cat or not disp:
+            cat, disp = classify_app(win.exe_name, win.title, win.cls)
+        return Target(
+            win.hwnd,
+            win.pid,
+            win.title,
+            win.cls,
+            exe_name=win.exe_name,
+            app_category=cat,
+            display_app_name=disp,
+        )
+
+    def _format_target_label(self, t: Target) -> str:
+        if t.cls == "CabinetWClass":
+            prefix = "[文件夹] "
+        elif t.display_app_name:
+            prefix = f"[{t.display_app_name}] "
+        else:
+            prefix = ""
+        return f"{prefix}{t.title[:54]}  ·  {t.pid}"
+
     def _poll_foreground_history(self):
         if self.closing:
             return
         try:
             fg = self.submitter.driver.get_foreground_hwnd()
-            if fg and get_window_pid(fg) != os.getpid():
+            if fg and fg not in self.controller.excluded_hwnds and get_window_pid(fg) != os.getpid():
                 self.controller.record_foreground_window(fg)
         except Exception:
             pass
@@ -312,23 +371,33 @@ class App:
         self.controller.auth_root = new_dir
 
     def _on_target_rebound(self, new_win: WindowInfo, evidence: str):
-        new_t = Target(new_win.hwnd, new_win.pid, new_win.title, new_win.cls)
+        new_t = self._target_from_window_info(new_win)
+        if new_t.cls != "CabinetWClass" and not getattr(self.controller, "from_explorer_handoff", False):
+            self.auth_root = ""
         def _apply():
             self.target = new_t
+            self._active_confirm_title = new_t.title
             self.choices = [t for t in getattr(self, "choices", [None])]
-            if all(t is None or t.hwnd != new_t.hwnd for t in self.choices):
+            replaced = False
+            for i in range(1, len(self.choices)):
+                if self.choices[i] is not None and self.choices[i].hwnd == new_t.hwnd:
+                    self.choices[i] = new_t
+                    replaced = True
+                    break
+            if not replaced:
                 self.choices.append(new_t)
             labels = ["临时便笺  ·  在这里体验"]
             sel_idx = 0
             for idx, t in enumerate(self.choices[1:], start=1):
-                prefix = "[文件夹] " if t.cls == "CabinetWClass" else ""
-                labels.append(f"{prefix}{t.title[:58]}  ·  {t.pid}")
+                labels.append(self._format_target_label(t))
                 if t.hwnd == new_t.hwnd:
                     sel_idx = idx
             self.combo.configure(values=labels)
             self.combo.current(sel_idx)
+            self._refresh_auth_badge()
             self._start_preview_loop(new_t)
-            self.status(f"已跟随窗口：{new_t.title[:22]}")
+            disp = new_t.display_app_name or new_t.title[:22]
+            self.status(f"已绑定窗口：{disp}")
         self.post(_apply)
 
     def _refresh_auth_badge(self):
@@ -350,24 +419,32 @@ class App:
         if not self.overlay_enabled.get():
             self.overlay.hide()
 
-    def _clear_choices(self):
+    def _clear_choices(self, *, keep_followups: bool = False):
         self.pending_choices = None
-        self.pending_followups = []
+        self.pending_choice_kind = ""
+        if not keep_followups:
+            self.pending_followups = []
         for ch in self.choice_bar.winfo_children():
             ch.destroy()
         self.choice_bar.pack_forget()
 
-    def _show_choices(self, choices: tuple[ExplorerItem, ...], mode: str, auth_root: str):
-        self._clear_choices()
+    def _show_choices(self, choices, mode: str, auth_root: str):
+        self._clear_choices(keep_followups=True)
         self.pending_choices = (choices, mode, auth_root)
+        self.pending_choice_kind = "window" if mode == "switch_window" else "explorer"
+        header_txt = "找到多个匹配窗口，请点击或说出编号：" if mode == "switch_window" else "找到多个匹配项，请点击或说出编号："
         tk.Label(
-            self.choice_bar, text="找到多个匹配项，请点击或说出编号：",
+            self.choice_bar, text=header_txt,
             bg="#fef3c7", fg="#92400e", font=(FONT, 9, "bold"),
         ).pack(side="left", padx=(0, 8))
         for idx, it in enumerate(choices[:9], start=1):
+            if mode == "switch_window":
+                lbl = f"{idx}. {it.display_app_name or it.exe_name or ''} {it.title[:26]}".strip()
+            else:
+                lbl = f"{idx}. {it.display_label}"
             button(
                 self.choice_bar,
-                f"{idx}. {it.display_label}",
+                lbl,
                 lambda i=idx: self._pick_choice(i),
                 "#ffffff", INK,
             ).pack(side="left", padx=(0, 5))
@@ -375,9 +452,11 @@ class App:
         self.choice_bar.pack(fill="x", before=self.history, pady=(2, 4))
 
     def _pick_choice(self, idx_1based: int):
-        if not self.pending_choices or self.gate.frozen or not self.target:
+        if not self.pending_choices or self.gate.frozen:
             return
         choices, mode, auth_root = self.pending_choices
+        if not self.target and mode != "switch_window":
+            return
         if not (1 <= idx_1based <= len(choices)):
             self.status(f"编号超出范围（1–{len(choices)}）")
             return
@@ -387,12 +466,27 @@ class App:
         token = self.controller.bump_task_version()
         spawn(self._run_picked_item, token, self.target, picked, mode, auth_root, followups)
 
-    def _run_picked_item(self, token, target, picked: ExplorerItem, mode: str, auth_root: str, followups=None):
+    def _run_picked_item(self, token, target, picked, mode: str, auth_root: str, followups=None):
         try:
-            actor = self._make_actor(target)
+            check(token)
+            actor = self._make_actor(target or Target(0, 0, "临时便笺", ""))
             actor.auth_root = auth_root
             cur_target = target
-            if mode == "open_external":
+            if mode == "switch_window":
+                if not self.controller._verify_switched_window_alive(picked):
+                    raise RuntimeError(f"目标窗口「{picked.title[:30]}」已关闭或身份变化，已停止")
+                self.controller.bind_target(picked, mode="manual", from_explorer_handoff=False)
+                self._on_target_rebound(picked, "user_disambiguated")
+                cur_target = self._target_from_window_info(picked)
+                actor = self._make_actor(cur_target)
+                res = {
+                    "status": "window_switched",
+                    "target_hwnd": picked.hwnd,
+                    "target_pid": picked.pid,
+                    "target_title": picked.title,
+                    "app_name": picked.display_app_name or picked.exe_name or picked.title,
+                }
+            elif mode == "open_external":
                 from .app_handoff import launch_associated_app_and_bind
                 hr = launch_associated_app_and_bind(
                     picked.path, auth_root, uia=self.uia,
@@ -400,19 +494,30 @@ class App:
                 )
                 if not hr.ok or hr.target is None:
                     raise RuntimeError(hr.reason)
+                self.controller.bind_target(hr.target, mode="handoff", from_explorer_handoff=True)
+                self.controller.last_explorer_target = target
+                self.controller.auth_root = auth_root
                 self._on_target_rebound(hr.target, hr.identity_evidence)
-                cur_target = Target(hr.target.hwnd, hr.target.pid, hr.target.title, hr.target.cls)
+                cur_target = self._target_from_window_info(hr.target)
                 actor = self._make_actor(cur_target)
                 res = {"status": "handoff_opened", "name": picked.name, "new_title": hr.target.title}
             else:
                 res = actor.open_resolved_item(picked, token, mode=mode, auth_root=auth_root)
-            for f_step in (followups or []):
+            for idx_f, f_step in enumerate(followups or []):
                 check(token)
+                self._active_confirm_title = getattr(cur_target, "title", "")
                 new_t, res = self.controller.execute_step(actor, f_step, token, prefer_external=True)
                 if res.get("posted") and not res.get("verified"):
                     break
+                if res.get("outcome_unknown"):
+                    break
+                if res.get("status") == "ambiguous":
+                    self.pending_followups = list((followups or [])[idx_f + 1 :])
+                    break
+                if res.get("status") == "draft_retained" and idx_f + 1 < len(followups or []):
+                    break
                 if new_t is not cur_target and getattr(new_t, "hwnd", 0) != getattr(cur_target, "hwnd", 0):
-                    cur_target = Target(new_t.hwnd, new_t.pid, new_t.title, new_t.cls)
+                    cur_target = self._target_from_window_info(new_t) if isinstance(new_t, WindowInfo) else new_t
                     actor = self._make_actor(cur_target)
             self.ui(token, lambda: self.status(self._format_result_status(res)))
         except Cancelled:
@@ -420,8 +525,33 @@ class App:
         except Exception as err:
             self.post(self.gate.run, token, lambda msg=str(err): self.status("已停  " + msg))
 
+    def _display_draft(self, draft_text: str, target_title: str, state: str, reason: str):
+        def _render():
+            badge = {
+                "draft_preview": "草稿已生成（尚未填入、未发送）",
+                "filled_unsent": "已通过 UIA 安全填入输入框（未发送、未按回车）",
+                "draft_retained": "已保留草稿（未写入、未发送）",
+                "unverified_retained": "已尝试填入但未核验（已保留草稿，未重试、未发送）",
+                "unknown_no_retry": "结果未知已停止（未重试、未发送）",
+            }.get(state, "消息草稿（未发送）")
+            self.draft_target_label.configure(text=f"{badge}  ·  {target_title[:36]}")
+            self.draft_status_label.configure(text=reason or badge)
+            self.draft_preview_text.configure(state="normal")
+            self.draft_preview_text.delete("1.0", "end")
+            self.draft_preview_text.insert("1.0", draft_text)
+            self.draft_preview_text.configure(state="disabled")
+            self.tabs.select(2)
+            self.preview_panel.set_notice(reason[:48] if reason else badge, "waiting" if state != "filled_unsent" else "success")
+        self.post(_render)
+
     def _format_result_status(self, res: dict) -> str:
         st = res.get("status")
+        if st == "window_switched":
+            return f"已切换目标：{res.get('app_name', res.get('target_title', ''))[:24]}"
+        if st == "draft_filled_uia":
+            return "已安全填入草稿（未发送、未按回车）"
+        if st == "draft_retained":
+            return str(res.get("reason", "已保留草稿，未写入、未发送"))[:36]
         if st == "handoff_opened":
             return f"已打开并绑定：{res.get('new_title', res.get('name', ''))[:24]}"
         if st == "found_text":
@@ -433,7 +563,7 @@ class App:
         if st == "posted_unverified":
             return f"已向窗口发送点击「{res.get('target')}」的请求，未确认效果，已停止后续操作"
         if st == "typed_sendinput":
-            return f"已输入 {res.get('chars', 0)} 字"
+            return f"已输入 {res.get('chars', 0)} 字（未发送）"
         if st == "key_sent":
             return f"已按键：{res.get('key')}"
         if st == "document_opened_internal":
@@ -451,7 +581,9 @@ class App:
         if st in ("scrolled_posted_unverified", "scrolled_sendinput"):
             return f"已向窗口发送向{res.get('direction')}滚动的请求，未确认效果，已停止后续操作"
         if st == "typed_uia":
-            return "已通过 UIA 后台写入"
+            return "已通过 UIA 安全填入（未发送）"
+        if st == "typed_uia_unverified":
+            return "已调用 UIA 写入但未核验（未重试、未发送）"
         return "完成"
 
     def _display_document(self, doc: DocumentContent) -> bool:
@@ -639,12 +771,11 @@ class App:
         self.end_input()
         self._clear_choices()
         all_wins = windows()
-        all_wins.sort(key=lambda t: (0 if t.cls == "CabinetWClass" else 1, t.title.casefold()))
+        all_wins.sort(key=lambda t: (0 if t.cls == "CabinetWClass" else (1 if t.app_category == "chat" else 2), t.title.casefold()))
         self.choices = [None] + all_wins
         labels = ["临时便笺  ·  在这里体验"]
         for t in self.choices[1:]:
-            prefix = "[文件夹] " if t.cls == "CabinetWClass" else ""
-            labels.append(f"{prefix}{t.title[:58]}  ·  {t.pid}")
+            labels.append(self._format_target_label(t))
         self.combo.configure(values=labels)
         sel_idx = 0
         if auto_bind_last:
@@ -655,21 +786,27 @@ class App:
                         sel_idx = i
                         break
         self.combo.current(sel_idx)
-        self.choose()
+        self.choose(is_manual=not auto_bind_last)
 
-    def choose(self):
+    def choose(self, is_manual: bool = True):
         self.end_input()
         self._clear_choices()
         self.submitter.revoke_authorization()
         self.target = self.choices[self.combo.current()]
+        self._active_confirm_title = self.target.title if self.target else ""
         self.auth_root = ""
         self.controller.auth_root = ""
         self.controller.last_explorer_target = None
+        self.controller.bind_target(
+            self.target,
+            mode=("manual" if is_manual else "follow") if self.target else "none",
+            from_explorer_handoff=False,
+        )
         self.last_request = ""
         self._refresh_auth_badge()
         self.label.configure(text="临时便笺" + ("  ·  已绑定外部窗口" if self.target else ""))
         self.hint.configure(
-            text="独立协作模式：绝不移动/点击/滚动系统鼠标；无 UIA 目标尝试直接投递（不保证所有应用生效）；键盘需单独确认授权。"
+            text="独立协作模式：自动匹配目标应用，优先后台 UIA/安全填入；绝不动系统鼠标、不抢焦点；草稿不自动发送。"
             if self.target else "便笺仅保留在本窗口，关闭前请自行复制。麦克风和外部输入默认关闭。"
         )
         self.demo_btn.configure(state="disabled" if self.target else "normal")
@@ -686,7 +823,8 @@ class App:
                         self._on_folder_changed(snap.folder_path)
                         self.post(self.status, f"已绑定：{Path(snap.folder_path).name or snap.folder_path}")
                     elif self.target is bound and not self.gate.frozen:
-                        self.post(self.status, f"已绑定：{bound.title[:22]}")
+                        disp = bound.display_app_name or bound.title[:22]
+                        self.post(self.status, f"已绑定：{disp}")
                 except Exception as err:
                     if self.target is bound and not self.gate.frozen:
                         self.post(self.status, "窗口信息读取失败：" + str(err))
@@ -758,9 +896,10 @@ class App:
                     return None
                 token = self.controller.bump_task_version()
             self.post(self.gate.run, token, lambda: self.status("听到了  ·  旧任务已停"))
-            if target is not None:
+            current = self.target
+            if current is not None:
                 # Read-only pre-observation while user is speaking; never executes prematurely!
-                spawn(self.controller.pre_observe_while_listening, target)
+                spawn(self.controller.pre_observe_while_listening, current)
             return token
 
         def finish(pcm, token):
@@ -836,9 +975,24 @@ class App:
                 bg=BG, fg=QUIET, font=(FONT, 9), justify="left", wraplength=520,
             ).pack(pady=10, anchor="w")
 
+            def _top_hwnds(win):
+                ids = set()
+                try:
+                    wid = int(win.winfo_id())
+                    ids.add(wid)
+                    import ctypes
+                    par = int(ctypes.windll.user32.GetParent(wid) or 0)
+                    if par:
+                        ids.add(par)
+                except Exception:
+                    pass
+                return ids
+
             def decide(ok):
                 if answer.is_set():
                     return
+                for hid in _top_hwnds(top):
+                    self.controller.excluded_hwnds.discard(hid)
                 self.popup = None
                 top.destroy()
                 if ok and not token.is_set():
@@ -846,6 +1000,11 @@ class App:
                 answer.set()
 
             self.popup = (token, decide)
+            try:
+                top.update_idletasks()
+                self.controller.excluded_hwnds.update(_top_hwnds(top))
+            except Exception:
+                pass
             top.protocol("WM_DELETE_WINDOW", lambda: decide(False))
             top.after(30000, lambda: decide(False))
             button(top, "拒绝（仅指路/UIA）", lambda: decide(False)).pack(side="left")
@@ -872,7 +1031,8 @@ class App:
             top.title("Live Pilot  ·  仅确认这一次")
             top.configure(bg=BG, padx=18, pady=14)
             top.attributes("-topmost", True)
-            tk.Label(top, text=self.target.title[:56] if self.target else "", font=(FONT, 10, "bold"), bg=BG, fg=TEAL, wraplength=530).pack()
+            shown_title = self._active_confirm_title or (self.target.title if self.target else "")
+            tk.Label(top, text=shown_title[:56], font=(FONT, 10, "bold"), bg=BG, fg=TEAL, wraplength=530).pack()
             if preview:
                 data, (x, y) = preview
                 img = Image.open(io.BytesIO(data)).convert("RGB").crop((x - 175, y - 69, x + 175, y + 69))
@@ -881,9 +1041,24 @@ class App:
                 tk.Label(top, image=top.photo).pack(pady=6)
             tk.Label(top, text=description, bg=BG, fg=INK, font=(FONT, 10), wraplength=540).pack(pady=12)
 
+            def _top_hwnds(win):
+                ids = set()
+                try:
+                    wid = int(win.winfo_id())
+                    ids.add(wid)
+                    import ctypes
+                    par = int(ctypes.windll.user32.GetParent(wid) or 0)
+                    if par:
+                        ids.add(par)
+                except Exception:
+                    pass
+                return ids
+
             def decide(ok):
                 if answer.is_set():
                     return
+                for hid in _top_hwnds(top):
+                    self.controller.excluded_hwnds.discard(hid)
                 self.popup = None
                 top.destroy()
                 if ok and not token.is_set():
@@ -891,6 +1066,11 @@ class App:
                 answer.set()
 
             self.popup = (token, decide)
+            try:
+                top.update_idletasks()
+                self.controller.excluded_hwnds.update(_top_hwnds(top))
+            except Exception:
+                pass
             top.protocol("WM_DELETE_WINDOW", lambda: decide(False))
             top.after(30000, lambda: decide(False))
             button(top, "取消", lambda: decide(False)).pack(side="left")
@@ -934,7 +1114,7 @@ class App:
                 self.post(self.preview_panel.set_pointer, None, state="waiting", label="已暂停，等待新指令")
                 return
 
-            if target and self.pending_choices:
+            if self.pending_choices and (target or self.pending_choices[1] == "switch_window"):
                 c_idx = parse_choice_index(req)
                 if c_idx is not None:
                     choices, mode, auth_root = self.pending_choices
@@ -942,6 +1122,7 @@ class App:
                         picked = choices[c_idx - 1]
                         followups = list(self.pending_followups)
                         self.pending_choices = None
+                        self.pending_choice_kind = ""
                         self.pending_followups = []
                         self.post(self._clear_choices)
                         self._run_picked_item(token, target, picked, mode, auth_root, followups)
@@ -954,11 +1135,66 @@ class App:
 
             start = time.perf_counter()
             self.controller.metrics["first_ui_change_ms"] = None
+            # A closed or unresponsive previous target must not block a new destination.
+            maybe_cross = explicit_switch_plan(req)
+            if maybe_cross:
+                self.pending_choices = None
+                self.pending_followups = []
+                self.post(self._clear_choices)
+                placeholder = Target(0, 0, "临时便笺", "")
+                actor = self._make_actor(placeholder)
+                cur_target = placeholder
+                last_res = {}
+                for idx_s, step in enumerate(maybe_cross):
+                    check(token)
+                    self._active_confirm_title = getattr(cur_target, "title", "")
+                    new_t, last_res = self.controller.execute_step(actor, step, token, prefer_external=True)
+                    if last_res.get("posted") and not last_res.get("verified"):
+                        break
+                    if last_res.get("outcome_unknown"):
+                        break
+                    if new_t is not cur_target and getattr(new_t, "hwnd", 0) != getattr(cur_target, "hwnd", 0):
+                        cur_target = self._target_from_window_info(new_t) if isinstance(new_t, WindowInfo) else new_t
+                        actor = self._make_actor(cur_target)
+                    if last_res.get("status") == "ambiguous":
+                        self.pending_followups = list(maybe_cross[idx_s + 1 :])
+                        break
+                    if last_res.get("status") == "draft_retained" and idx_s + 1 < len(maybe_cross):
+                        break
+                self.ui(token, lambda: self.status(self._format_result_status(last_res)))
+                return
             if target:
+                # Natural foreground following ONLY when user has NOT manually pinned a target!
+                if getattr(self.controller, "binding_mode", "none") == "follow":
+                    latest = self.controller.resolve_initial_work_window()
+                    if latest is not None and latest.hwnd != getattr(target, "hwnd", 0):
+                        self.controller.bind_target(latest, mode="follow", from_explorer_handoff=False)
+                        target = self._target_from_window_info(latest)
+                        self._on_target_rebound(latest, "foreground_follow")
+
                 actor = self._make_actor(target)
                 actor.guard_window_alive()
-                plan_ctx = f"explorer:{self.auth_root}" if self.auth_root else (context if edit else "")
-                steps = self.model.plan(req, token, plan_ctx)
+                is_exp_now = (getattr(target, "cls", "") == "CabinetWClass")
+                uia_clues = None
+                if not is_exp_now and hasattr(self.uia, "inspect_window"):
+                    try:
+                        maybe = self.uia.inspect_window(target.hwnd, target.pid)
+                        if isinstance(maybe, dict) and maybe.get("ok"):
+                            uia_clues = maybe
+                    except Exception:
+                        uia_clues = None
+                app_ctx = self.controller.build_app_context(target, uia_clues=uia_clues)
+                if is_exp_now and self.auth_root:
+                    plan_ctx = f"explorer:{self.auth_root}"
+                elif getattr(self.controller, "from_explorer_handoff", False) and self.auth_root:
+                    plan_ctx = f"explorer_external:{self.auth_root}"
+                else:
+                    plan_ctx = context if edit else ""
+                if isinstance(app_ctx, AppContext):
+                    steps = self.model.plan(req, token, plan_ctx, app_context=app_ctx)
+                    steps = validate_plan_for_target(steps, app_ctx, raw_text=req)
+                else:
+                    steps = self.model.plan(req, token, plan_ctx)
                 elapsed = round(1000 * (time.perf_counter() - start))
                 self.ui(token, lambda: self.status(f"规划 {elapsed} ms  ·  {len(steps)} 步"))
                 # v0.3: "打开项目说明" launches real associated app by default; "看一下..." uses built-in reader!
@@ -977,24 +1213,31 @@ class App:
                         picked = choices[c_idx - 1]
                         followups = list(self.pending_followups)
                         self.pending_choices = None
+                        self.pending_choice_kind = ""
                         self.pending_followups = []
                         self.post(self._clear_choices)
                         self._run_picked_item(token, cur_target, picked, mode, auth_root, followups)
                         return
                     else:
                         self.pending_choices = None
+                        self.pending_choice_kind = ""
                         self.pending_followups = []
                         self.post(self._clear_choices)
+                        self._active_confirm_title = getattr(cur_target, "title", "")
                         new_t, last_res = self.controller.execute_step(
                             actor, step, token, prefer_external=prefer_ext,
                         )
                         if last_res.get("posted") and not last_res.get("verified"):
                             break
+                        if last_res.get("outcome_unknown"):
+                            break
                         if new_t is not cur_target and getattr(new_t, "hwnd", 0) != getattr(cur_target, "hwnd", 0):
-                            cur_target = Target(new_t.hwnd, new_t.pid, new_t.title, new_t.cls)
+                            cur_target = self._target_from_window_info(new_t) if isinstance(new_t, WindowInfo) else new_t
                             actor = self._make_actor(cur_target)
                         if last_res.get("status") == "ambiguous":
                             self.pending_followups = list(steps[idx_s + 1 :])
+                            break
+                        if last_res.get("status") == "draft_retained" and idx_s + 1 < len(steps):
                             break
                 self.ui(token, lambda: self.status(self._format_result_status(last_res)))
             else:

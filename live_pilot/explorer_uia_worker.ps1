@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -13,6 +13,7 @@ public static class LpWin32 {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
@@ -26,13 +27,81 @@ function Get-ClientSize([IntPtr]$hwnd) {
     return @([int]($rc.Right - $rc.Left), [int]($rc.Bottom - $rc.Top))
 }
 
-function Verify-Binding([long]$hwndInt, [int]$expectedPid) {
+function Get-WindowClass([IntPtr]$hwnd) {
+    $sb = New-Object System.Text.StringBuilder 256
+    $n = [LpWin32]::GetClassNameW($hwnd, $sb, $sb.Capacity)
+    if ($n -le 0) { return '' }
+    return $sb.ToString()
+}
+
+function Get-ProcessExeName([int]$procId) {
+    if ($procId -le 0) { return '' }
+    try {
+        $p = [System.Diagnostics.Process]::GetProcessById($procId)
+        $nm = [string]$p.ProcessName
+        if ($nm) { return ($nm.ToLowerInvariant() + '.exe') }
+    } catch {}
+    return ''
+}
+
+function Verify-Binding([long]$hwndInt, [int]$expectedPid, [string]$expectedClass = '', [string]$expectedExe = '') {
     $h = [IntPtr]::new($hwndInt)
     if (-not [LpWin32]::IsWindow($h)) { return $false }
     [uint32]$actualPid = 0
     [void][LpWin32]::GetWindowThreadProcessId($h, [ref]$actualPid)
     if ($expectedPid -gt 0 -and [int]$actualPid -ne $expectedPid) { return $false }
+    if ($expectedClass) {
+        $actualCls = Get-WindowClass $h
+        if ($actualCls -ne $expectedClass) { return $false }
+    }
+    if ($expectedExe) {
+        $actualExe = Get-ProcessExeName ([int]$actualPid)
+        if ($actualExe -and $actualExe -ne $expectedExe.ToLowerInvariant()) { return $false }
+    }
     return $true
+}
+
+function Get-WritableInputCandidates([IntPtr]$hwnd) {
+    $candidates = New-Object System.Collections.ArrayList
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    if ($null -eq $root) { return $candidates }
+    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty, $true)
+    $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    foreach ($el in $els) {
+        try {
+            if ($el.Current.IsPassword) { continue }
+            if ($el.Current.IsOffscreen) { continue }
+            if (-not $el.Current.IsEnabled) { continue }
+            # A chat composer can be unavailable while search is still editable.
+            $label = ([string]$el.Current.Name) + ' ' + ([string]$el.Current.AutomationId)
+            if ($label -match '(?i)搜索|查找|地址栏|网址|search|omnibox|address\s*bar|find\s*(box|in page)') { continue }
+            $ct = $el.Current.ControlType
+            if ($ct -eq [System.Windows.Automation.ControlType]::Edit -or $ct -eq [System.Windows.Automation.ControlType]::Document) {
+                $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                if (-not $vp.Current.IsReadOnly) {
+                    [void]$candidates.Add($el)
+                }
+            }
+        } catch {}
+    }
+    return $candidates
+}
+
+function Get-InputControlCurrentText($el, $vp) {
+    # Never infer that text is absent when the provider fails to read it.
+    $curVal = $vp.Current.Value
+    if ($null -eq $curVal) { throw 'uia_input_value_unknown' }
+    if ($curVal.Length -gt 0) { return $curVal }
+    try {
+        $tp = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            $t = $tp.DocumentRange.GetText(128)
+            if ($null -eq $t) { throw 'uia_input_text_unknown' }
+            $t = $t.Trim("`r", "`n")
+            if ($t.Length -gt 0) { return $t }
+        }
+    } catch { throw 'uia_input_text_unknown' }
+    return ''
 }
 
 function Rect-ToClient([IntPtr]$hwnd, $rect) {
@@ -148,7 +217,9 @@ while ($true) {
         if ($cmd -eq 'quit') { break }
         $hwndInt = [long]$req.hwnd
         $expectedPid = [int]$req.pid
-        if (-not (Verify-Binding $hwndInt $expectedPid)) {
+        $expectedCls = if ($null -ne $req.expected_class) { [string]$req.expected_class } else { '' }
+        $expectedExe = if ($null -ne $req.expected_exe) { [string]$req.expected_exe } else { '' }
+        if (-not (Verify-Binding $hwndInt $expectedPid $expectedCls $expectedExe)) {
             $err = [ordered]@{ ok = $false; error = 'window_binding_invalid' }
             [Console]::Out.WriteLine(($err | ConvertTo-Json -Compress))
             [Console]::Out.Flush()
@@ -374,31 +445,83 @@ while ($true) {
         }
         elseif ($cmd -eq 'uia_set_value') {
             $val = [string]$req.value
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty, $true)
-            $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-            $candidates = New-Object System.Collections.ArrayList
-            foreach ($el in $els) {
-                try {
-                    if ($el.Current.IsPassword) { continue }
-                    $ct = $el.Current.ControlType
-                    if ($ct -eq [System.Windows.Automation.ControlType]::Edit -or $ct -eq [System.Windows.Automation.ControlType]::Document) {
-                        $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-                        if (-not $vp.Current.IsReadOnly) { [void]$candidates.Add($el) }
-                    }
-                } catch {}
-            }
+            $noOverwrite = $true
+            if ($null -ne $req.no_overwrite) { $noOverwrite = [bool]$req.no_overwrite }
+            $candidates = @(Get-WritableInputCandidates $hwnd)
             if ($candidates.Count -ne 1) {
-                $out = [ordered]@{ ok = $false; error = ('uia_value_target_' + $(if ($candidates.Count -eq 0) { 'not_found' } else { 'ambiguous' })) }
-                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress))
+                $candNames = @()
+                foreach ($cel in $candidates) {
+                    try {
+                        $cn = ([string]$cel.Current.Name).Trim()
+                        if ($cn) { $candNames += $cn.Substring(0, [Math]::Min(40, $cn.Length)) }
+                    } catch {}
+                    if ($candNames.Count -ge 5) { break }
+                }
+                $out = [ordered]@{
+                    ok = $false
+                    error = ('uia_value_target_' + $(if ($candidates.Count -eq 0) { 'not_found' } else { 'ambiguous' }))
+                    input_candidates_count = $candidates.Count
+                    candidate_names = $candNames
+                }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 3 -Compress))
                 [Console]::Out.Flush()
                 continue
             }
             $el = $candidates[0]
+            $r = $el.Current.BoundingRectangle
+            $bc = Rect-ToClient $hwnd $r
+            $bs = Rect-ToScreen $r
+            $elName = [string]$el.Current.Name
             $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-            $vp.SetValue($val)
-            $out = [ordered]@{ ok = $true; method = 'ValuePattern'; verified = ([string]$vp.Current.Value -eq $val); element_name = [string]$el.Current.Name }
-            [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress))
+            try { $existing = Get-InputControlCurrentText $el $vp } catch {
+                [Console]::Out.WriteLine('{"ok":false,"error":"uia_input_value_unknown"}')
+                [Console]::Out.Flush()
+                continue
+            }
+            if ($noOverwrite -and $existing.Length -gt 0) {
+                $out = [ordered]@{
+                    ok = $false
+                    error = 'uia_target_not_empty'
+                    existing_len = $existing.Length
+                    element_name = $elName
+                    client_size = (Get-ClientSize $hwnd)
+                    bbox_client = $bc
+                    bbox_screen = $bs
+                }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 4 -Compress))
+                [Console]::Out.Flush()
+                continue
+            }
+            try {
+                # Pure UIA ValuePattern.SetValue: NO SetFocus, NO SetForegroundWindow, NO clipboard, NO Enter!
+                $vp.SetValue($val)
+            } catch {
+                $out = [ordered]@{
+                    ok = $false
+                    error = 'uia_set_value_unknown'
+                    outcome_unknown = $true
+                    detail = $_.Exception.Message
+                    element_name = $elName
+                }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress))
+                [Console]::Out.Flush()
+                continue
+            }
+            $actualVal = ''
+            $readErr = $false
+            try { $actualVal = [string]$vp.Current.Value } catch { $readErr = $true }
+            $verified = (-not $readErr) -and ($actualVal -ceq $val)
+            $out = [ordered]@{
+                ok = $true
+                method = 'ValuePattern'
+                verified = $verified
+                actual_len = $actualVal.Length
+                element_name = $elName
+                client_size = (Get-ClientSize $hwnd)
+                bbox_client = $bc
+                bbox_screen = $bs
+            }
+            [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 4 -Compress))
             [Console]::Out.Flush()
         }
         elseif ($cmd -eq 'explorer_navigate') {
@@ -497,6 +620,12 @@ while ($true) {
             $docTextLen = 0
             $ctrlBboxClient = $null
             $ctrlBboxScreen = $null
+            $inputCandidatesCount = 0
+            $uniqueInputName = ''
+            $uniqueInputEmpty = $null
+            $writableInputNames = @()
+            $controlLabels = @()
+            $hasSendButton = $false
             if ($null -ne $root) {
                 try {
                     $cText = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsTextPatternAvailableProperty, $true)
@@ -521,9 +650,48 @@ while ($true) {
                     $hasScroll = ($sEls.Count -gt 0)
                 } catch {}
                 try {
-                    $cVal = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty, $true)
-                    $vEls = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cVal)
-                    $hasValue = ($vEls.Count -gt 0)
+                    $wCands = @(Get-WritableInputCandidates $hwnd)
+                    $inputCandidatesCount = $wCands.Count
+                    $hasValue = ($inputCandidatesCount -gt 0)
+                    foreach ($wel in $wCands) {
+                        try {
+                            $wn = ([string]$wel.Current.Name).Trim()
+                            if ($wn) { $writableInputNames += $wn.Substring(0, [Math]::Min(40, $wn.Length)) }
+                        } catch {}
+                        if ($writableInputNames.Count -ge 5) { break }
+                    }
+                    if ($inputCandidatesCount -eq 1) {
+                        $w0 = $wCands[0]
+                        try { $uniqueInputName = ([string]$w0.Current.Name).Trim() } catch {}
+                        try {
+                            $vp0 = $w0.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                            $ex0 = Get-InputControlCurrentText $w0 $vp0
+                            $uniqueInputEmpty = ($ex0.Length -eq 0)
+                        } catch {}
+                    }
+                } catch {}
+                try {
+                    $cBtn = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+                    $cTab = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+                    $cMnu = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
+                    $cOr = New-Object System.Windows.Automation.OrCondition(@($cBtn, $cTab, $cMnu))
+                    $bEls = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cOr)
+                    $seenLab = @{}
+                    foreach ($be in $bEls) {
+                        try {
+                            if ($be.Current.IsOffscreen -or -not $be.Current.IsEnabled) { continue }
+                            $bn = ([string]$be.Current.Name).Trim()
+                            if (-not $bn) { continue }
+                            $bnShort = $bn.Substring(0, [Math]::Min(36, $bn.Length))
+                            $bk = $bnShort.ToLowerInvariant()
+                            if ($bk -match 'send|发送') { $hasSendButton = $true }
+                            if (-not $seenLab.ContainsKey($bk)) {
+                                $seenLab[$bk] = $true
+                                $controlLabels += $bnShort
+                            }
+                            if ($controlLabels.Count -ge 15) { break }
+                        } catch {}
+                    }
                 } catch {}
                 if ($q) {
                     $found = Find-UiaElementByName $hwnd $q @('Button','MenuItem','Hyperlink','ListItem','DataItem','TabItem','CheckBox','RadioButton','Edit','Text')
@@ -544,6 +712,12 @@ while ($true) {
                 snippet = $snippet
                 control_bbox_client = $ctrlBboxClient
                 control_bbox_screen = $ctrlBboxScreen
+                input_candidates_count = $inputCandidatesCount
+                unique_writable_input_name = $uniqueInputName
+                unique_writable_input_empty = $uniqueInputEmpty
+                writable_input_names = $writableInputNames
+                control_labels = $controlLabels
+                has_send_button = $hasSendButton
             }
             [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 4 -Compress))
             [Console]::Out.Flush()

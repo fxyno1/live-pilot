@@ -42,10 +42,14 @@ from .app_handoff import (
     HandoffResult,
     WindowInfo,
     check_file_association,
+    classify_app,
+    enumerate_work_windows,
     find_last_active_work_window,
+    get_process_image_info,
     launch_associated_app_and_bind,
+    resolve_open_window,
 )
-from .assistant_local import Action, Cancelled, Gate, check
+from .assistant_local import Action, AppContext, Cancelled, EXPLORER_ONLY_OPS, Gate, check
 from .doc_actions import (
     ExplorerItem,
     Resolution,
@@ -53,6 +57,7 @@ from .doc_actions import (
     resolve_explorer_target,
     validate_safe_path,
 )
+from .explorer_uia import ExplorerUiaWorker
 from .independent_input import (
     DeliveryReceipt,
     DirectWindowMessageDriver,
@@ -821,6 +826,8 @@ class UnifiedTaskController:
         on_folder_changed: Optional[Callable[[str], None]] = None,
         on_target_rebound: Optional[Callable[[WindowInfo, str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
+        on_draft_ready: Optional[Callable[[str, str, str, str], None]] = None,
+        window_enumerator: Optional[Callable[[], List[WindowInfo]]] = None,
     ) -> None:
         self.gate = gate
         self.grounder = grounder
@@ -839,10 +846,16 @@ class UnifiedTaskController:
         self.on_folder_changed = on_folder_changed
         self.on_target_rebound = on_target_rebound
         self.on_status = on_status
+        self.on_draft_ready = on_draft_ready
+        self.window_enumerator = window_enumerator
 
         self.task_version: int = 0
         self.auth_root: str = ""
         self.last_explorer_target: Any = None
+        self.from_explorer_handoff: bool = False
+        self.binding_mode: str = "none"  # "none" | "manual" | "handoff" | "follow"
+        self.active_target: Any = None
+        self.excluded_hwnds: set[int] = set()
         self.last_trace: List[Dict[str, Any]] = []
         self.metrics: Dict[str, Any] = {
             "takeover_detected_ms": None,
@@ -884,7 +897,299 @@ class UnifiedTaskController:
         del self._window_history[12:]
 
     def resolve_initial_work_window(self) -> Optional[WindowInfo]:
-        return find_last_active_work_window(history=self._window_history)
+        return find_last_active_work_window(
+            history=self._window_history,
+            exclude_hwnds=self.excluded_hwnds,
+        )
+
+    def bind_target(
+        self,
+        target: Any,
+        *,
+        mode: str = "manual",
+        from_explorer_handoff: bool = False,
+    ) -> None:
+        prev_hwnd = int(getattr(self.active_target, "hwnd", 0) or 0)
+        new_hwnd = int(getattr(target, "hwnd", 0) or 0)
+        if prev_hwnd != new_hwnd:
+            self.submitter.revoke_authorization()
+        self.active_target = target
+        self.binding_mode = mode if target is not None else "none"
+        self.from_explorer_handoff = bool(from_explorer_handoff)
+        if not from_explorer_handoff:
+            self.last_explorer_target = None
+            if target is None or getattr(target, "cls", "") != "CabinetWClass":
+                self.auth_root = ""
+
+    def _uia_binding_kw(self, target: Any) -> Dict[str, Any]:
+        if isinstance(self.uia, ExplorerUiaWorker):
+            return {
+                "expected_class": getattr(target, "cls", "") or "",
+                "expected_exe": getattr(target, "exe_name", "") or "",
+            }
+        return {}
+
+    def build_app_context(
+        self,
+        target: Any,
+        *,
+        uia_clues: Optional[Dict[str, Any]] = None,
+    ) -> AppContext:
+        hwnd = int(getattr(target, "hwnd", 0) or 0)
+        pid = int(getattr(target, "pid", 0) or 0)
+        title = str(getattr(target, "title", "") or "")
+        cls = str(getattr(target, "cls", "") or "")
+        exe_name = str(getattr(target, "exe_name", "") or "")
+        if not exe_name and pid:
+            exe_name, _ = get_process_image_info(pid)
+        cat = str(getattr(target, "app_category", "") or "")
+        disp = str(getattr(target, "display_app_name", "") or "")
+        if not cat or not disp:
+            c2, d2 = classify_app(exe_name, title, cls)
+            cat = cat or c2
+            disp = disp or d2
+        is_exp = (cls == "CabinetWClass")
+        clues = uia_clues if isinstance(uia_clues, dict) else {}
+        labels = tuple(str(x) for x in (clues.get("control_labels") or ())[:15])
+        return AppContext(
+            hwnd=hwnd,
+            pid=pid,
+            title=title,
+            cls=cls,
+            exe_name=exe_name,
+            app_category=cat,
+            display_name=disp,
+            is_explorer=is_exp,
+            from_explorer_handoff=bool(self.from_explorer_handoff and not is_exp),
+            has_value_pattern=bool(clues.get("has_value_pattern", False)),
+            input_candidates_count=int(clues.get("input_candidates_count") or 0),
+            unique_writable_input_name=str(clues.get("unique_writable_input_name", "") or ""),
+            unique_writable_input_empty=clues.get("unique_writable_input_empty"),
+            has_send_button=bool(clues.get("has_send_button", False)),
+            control_labels=labels,
+            folder_path=(self.auth_root if is_exp else ""),
+        )
+
+    def _emit_draft(self, draft_text: str, target_title: str, state: str, reason: str) -> None:
+        if self.on_draft_ready is not None:
+            try:
+                self.on_draft_ready(draft_text, target_title, state, reason)
+            except Exception:
+                pass
+
+    def _verify_switched_window_alive(self, win: WindowInfo) -> bool:
+        if not self.submitter.driver.is_window(win.hwnd):
+            return False
+        if self.submitter.driver.get_window_pid(win.hwnd) != int(win.pid):
+            return False
+        if isinstance(self.submitter.driver, Win32RawInputDriver) and _user32 is not None:
+            buf = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(win.hwnd, buf, len(buf))
+            if buf.value != win.cls:
+                return False
+            if win.exe_name:
+                live_exe, _ = get_process_image_info(win.pid)
+                if live_exe and live_exe != win.exe_name.lower():
+                    return False
+        return True
+
+    def _safe_uia_fill_text(
+        self,
+        actor: Any,
+        step: Action,
+        token: threading.Event,
+        *,
+        is_draft: bool,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        target = actor.t
+        val = step.value
+        t_title = getattr(target, "title", "") or getattr(target, "display_app_name", "") or ""
+        bkw = self._uia_binding_kw(target)
+
+        if is_draft:
+            self._emit_draft(val, t_title, "draft_preview", "草稿已生成，尚未写入输入框、未发送")
+
+        # Ask confirmation once if sensitive keyword is present and we didn't already confirm before UIA
+        confirmed_once = False
+        u_info: Dict[str, Any] = {}
+        try:
+            u_info = self.uia.inspect_window(target.hwnd, target.pid, **bkw) or {}
+        except Exception:
+            u_info = {}
+
+        uia_err = ""
+        existing_len = 0
+        cand_count = u_info.get("input_candidates_count")
+        unique_empty = u_info.get("unique_writable_input_empty")
+        if u_info.get("ok") and cand_count == 0:
+            uia_err = "uia_value_target_not_found"
+        elif u_info.get("ok") and isinstance(cand_count, int) and cand_count > 1:
+            uia_err = "uia_value_target_ambiguous"
+        elif u_info.get("ok") and cand_count == 1 and unique_empty is False:
+            uia_err = "uia_target_not_empty"
+        elif u_info.get("ok") and u_info.get("has_value_pattern") is False and cand_count is None:
+            uia_err = "uia_value_target_not_found"
+        else:
+            # Target may expose a unique writable empty input box -> confirm once, then UIA safe fill!
+            input_label = str(u_info.get("unique_writable_input_name") or "目标输入框")
+            action_label = "草稿" if is_draft else "文字"
+            prompt_msg = (
+                f"对象：{t_title[:48]}\n"
+                f"准备通过 UIA 安全填入「{input_label}」（不抢焦点、不改剪贴板、不覆盖已有内容、不会自动发送或按回车）：\n\n"
+                f"{val}"
+            )
+            try:
+                self.ask_confirm(token, prompt_msg, None)
+                confirmed_once = True
+            except Cancelled:
+                raise
+            except Exception as deny_exc:
+                reason = f"已取消填入，{action_label}已保留（未写入、未发送）：{deny_exc}"
+                self._emit_draft(val, t_title, "draft_retained", reason)
+                return target, {
+                    "status": "draft_retained",
+                    "draft": val,
+                    "filled": False,
+                    "verified": False,
+                    "sent": False,
+                    "reason": reason,
+                }
+            check(token)
+            actor.guard_window_alive()
+
+            set_kw = dict(bkw)
+            if isinstance(self.uia, ExplorerUiaWorker):
+                set_kw["no_overwrite"] = True
+            vr = self.gate.run(token, lambda: self.uia.set_value(target.hwnd, target.pid, val, **set_kw))
+            if not isinstance(vr, dict):
+                vr = {"ok": False, "error": "uia_set_value_unknown", "outcome_unknown": True}
+
+            if vr.get("ok") and vr.get("verified"):
+                self._emit_draft(val, t_title, "filled_unsent", "已通过 UIA 安全填入输入框（未发送、未按回车）")
+                self._emit_pointer_for_target(target, "success", "已安全填入（未发送）")
+                return target, {
+                    "status": "draft_filled_uia" if is_draft else "typed_uia",
+                    "draft": val,
+                    "filled": True,
+                    "verified": True,
+                    "sent": False,
+                    "element_name": vr.get("element_name", ""),
+                    "uia": vr,
+                }
+
+            if vr.get("ok") and not vr.get("verified"):
+                reason = "已调用 UIA 填入，但未能回读核验内容；已保留草稿且未重试、未发送"
+                self._emit_draft(val, t_title, "unverified_retained", reason)
+                self._emit_pointer_for_target(target, "waiting", "填入未核验（未重试）")
+                return target, {
+                    "status": "draft_retained",
+                    "draft": val,
+                    "filled": True,
+                    "verified": False,
+                    "sent": False,
+                    "outcome_unknown": True,
+                    "reason": reason,
+                }
+
+            if vr.get("outcome_unknown"):
+                reason = "UIA 填入结果未知，已停止且不会重试或改用键盘输入；已保留草稿，未发送"
+                self._emit_draft(val, t_title, "unknown_no_retry", reason)
+                self._emit_pointer_for_target(target, "waiting", "结果未知已停（未重试）")
+                return target, {
+                    "status": "draft_retained",
+                    "draft": val,
+                    "filled": False,
+                    "verified": False,
+                    "sent": False,
+                    "outcome_unknown": True,
+                    "reason": reason,
+                }
+
+            uia_err = str(vr.get("error", "uia_set_value_failed"))
+            existing_len = int(vr.get("existing_len") or 0)
+
+        # Build honest Chinese explanation when UIA safe fill did not run
+        if uia_err == "uia_target_not_empty":
+            ex_note = f"（约 {existing_len} 字）" if existing_len else ""
+            reason = f"目标输入框已有内容{ex_note}，为避免覆盖已保留草稿，未写入、未发送"
+        elif uia_err == "uia_value_target_ambiguous":
+            reason = "目标窗口存在多个可写输入框，无法唯一确定安全写入目标，已保留草稿，未写入、未发送"
+        elif uia_err == "uia_value_target_not_found":
+            reason = "目标窗口未暴露唯一可安全写入的 UIA 输入框，已保留草稿，未写入、未发送"
+        else:
+            reason = f"当前控件不支持 UIA 安全填入（{uia_err}），已保留草稿，未写入、未发送"
+
+        # Chat relay drafts NEVER fall back to global keyboard injection!
+        # Also NEVER overwrite non-empty box or guess among ambiguous boxes via SendInput!
+        if is_draft or uia_err in ("uia_target_not_empty", "uia_value_target_ambiguous"):
+            self._emit_draft(val, t_title, "draft_retained", reason)
+            self._emit_pointer_for_target(target, "waiting", "已保留草稿（未输入）")
+            return target, {
+                "status": "draft_retained",
+                "draft": val,
+                "filled": False,
+                "verified": False,
+                "sent": False,
+                "reason": reason,
+            }
+
+        # Strict safety check before even offering foreground keyboard fallback for explicit `type`:
+        live_fg = self.submitter.driver.get_foreground_hwnd()
+        focus_fn = getattr(self.submitter.driver, "get_window_focus_hwnd", get_window_focus_hwnd)
+        live_focus = focus_fn(target.hwnd)
+        if live_fg != int(target.hwnd) or not live_focus:
+            bg_reason = f"{reason}（目标窗口不在前台或焦点未知，禁止后台全局键盘注入）"
+            self._emit_draft(val, t_title, "draft_retained", bg_reason)
+            self._emit_pointer_for_target(target, "waiting", "已保留草稿（后台未注入）")
+            return target, {
+                "status": "draft_retained",
+                "draft": val,
+                "filled": False,
+                "verified": False,
+                "sent": False,
+                "reason": bg_reason,
+            }
+
+        if not confirmed_once and any(k in val for k in SENSITIVE_ACTION_KEYWORDS):
+            try:
+                self.ask_confirm(token, f"敏感内容确认：在「{t_title[:48]}」输入以下文字（不自动发送）：\n\n{val}", None)
+            except Cancelled:
+                raise
+            except Exception as deny_exc:
+                d_reason = f"已取消敏感输入，草稿已保留（未写入、未发送）：{deny_exc}"
+                self._emit_draft(val, t_title, "draft_retained", d_reason)
+                return target, {"status": "draft_retained", "draft": val, "filled": False, "verified": False, "sent": False, "reason": d_reason}
+
+        if self.submitter.is_authorized_for(target.hwnd, kind="keyboard") or self._ensure_desktop_auth(
+            token, target, f"在「{t_title}」当前已知焦点进行前景键盘输入（不移动系统鼠标、不自动回车）", kind="keyboard",
+        ):
+            if not self.wait_until_user_idle(token):
+                self._emit_draft(val, t_title, "draft_retained", "用户正在操作，已让路并保留草稿")
+                self._emit_pointer_for_target(target, "paused_yield", "用户操作中，已让路")
+                raise RuntimeError("用户正在操作，已让路")
+            ok, n_sent, k_reason = self.submitter.submit_text_chunked(
+                token=token,
+                target_hwnd=target.hwnd,
+                target_pid=target.pid,
+                text=val,
+            )
+            if not ok:
+                fail_reason = f"前景键盘输入已停止（已发 {n_sent} 字）：{k_reason}，已保留草稿"
+                self._emit_draft(val, t_title, "draft_retained", fail_reason)
+                self._emit_pointer_for_target(target, "failed", k_reason[:24])
+                raise RuntimeError(k_reason)
+            self._emit_pointer_for_target(target, "success", f"已输入 {n_sent} 字（未发送）")
+            return target, {"status": "typed_sendinput", "chars": n_sent, "sent": False}
+
+        self._emit_draft(val, t_title, "draft_retained", reason + "（未授权前景键盘输入）")
+        return target, {
+            "status": "draft_retained",
+            "draft": val,
+            "filled": False,
+            "verified": False,
+            "sent": False,
+            "reason": reason + "（未授权前景键盘输入）",
+        }
 
     def bump_task_version(self, *, freeze: bool = False) -> threading.Event:
         self.task_version += 1
@@ -1060,9 +1365,51 @@ class UnifiedTaskController:
         target = actor.t
         op, val = step.op, step.value
 
-        # Check sensitive confirmation first
-        if op in ("click", "icon", "type") and any(k in val for k in SENSITIVE_ACTION_KEYWORDS):
+        # Check sensitive confirmation first (draft_message/type confirm inside safe UIA flow with full draft preview!)
+        if op in ("click", "icon") and any(k in val for k in SENSITIVE_ACTION_KEYWORDS):
             self.ask_confirm(token, f"敏感动作确认：执行「{val}」\n对象：{getattr(target, 'title', '')}", None)
+        elif op in ("type", "draft_message") and any(k in val for k in SENSITIVE_ACTION_KEYWORDS):
+            # Still ask sensitive confirmation clearly even before any fallback!
+            pass
+
+        # 0. Explicit switch to an already-open app/window (auto-match + disambiguation, NO SetForegroundWindow!)
+        if op == "switch_window":
+            wins = (
+                self.window_enumerator()
+                if self.window_enumerator is not None
+                else enumerate_work_windows(exclude_hwnds=self.excluded_hwnds, include_minimized=True)
+            )
+            w_res = resolve_open_window(val, wins, exclude_pids={os.getpid()}, exclude_hwnds=self.excluded_hwnds)
+            if w_res.status == "ambiguous":
+                self._emit_pointer_for_target(target, "waiting", f"重名窗口待选择（{len(w_res.choices)}个）")
+                if self.on_ambiguous:
+                    self.on_ambiguous(w_res.choices, "switch_window", "")
+                return target, {
+                    "status": "ambiguous",
+                    "choice_kind": "window",
+                    "choices": [f"{w.display_app_name or w.exe_name}: {w.title}" for w in w_res.choices],
+                    "reason": w_res.reason,
+                }
+            if w_res.status in ("blocked", "not_found") or w_res.window is None:
+                self._emit_pointer_for_target(target, "failed", w_res.reason[:24])
+                raise ValueError(w_res.reason)
+            win = w_res.window
+            if not self._verify_switched_window_alive(win):
+                msg = f"目标窗口「{win.title[:30]}」已关闭或身份变化，已停止切换（未执行后续操作）"
+                self._emit_pointer_for_target(target, "failed", "目标窗口已失效")
+                raise RuntimeError(msg)
+            self.bind_target(win, mode="manual", from_explorer_handoff=False)
+            if self.on_target_rebound:
+                self.on_target_rebound(win, w_res.reason)
+            self._emit_pointer_for_target(win, "pointing", f"已切换：{win.display_app_name or win.title[:16]}")
+            return win, {
+                "status": "window_switched",
+                "target_hwnd": win.hwnd,
+                "target_pid": win.pid,
+                "target_title": win.title,
+                "app_name": win.display_app_name or win.exe_name or win.title,
+                "evidence": w_res.reason,
+            }
 
         # 1. Point-only ("在哪" / "帮我指一下") -> ZERO clicks / ZERO inputs!
         if op == "locate_only":
@@ -1126,17 +1473,43 @@ class UnifiedTaskController:
             self._emit_pointer_for_target(target, "failed", f"未找到「{val}」")
             raise ValueError(f"在当前文档/页面中未找到「{val}」")
 
-        # 3. Real external associated application open & cross-window handoff
+        # 3. Guard Explorer-only ops on non-Explorer targets BEFORE touching any Explorer window!
+        if op in EXPLORER_ONLY_OPS:
+            cur_cat = getattr(target, "app_category", "") or classify_app(
+                getattr(target, "exe_name", ""),
+                getattr(target, "title", ""),
+                getattr(target, "cls", ""),
+            )[0]
+            is_exp_tgt = (getattr(target, "cls", "") == "CabinetWClass")
+            allow_hist_explorer = self.from_explorer_handoff or (
+                self.binding_mode == "none" and cur_cat != "chat"
+            )
+            if not is_exp_tgt and not (allow_hist_explorer and self.last_explorer_target is not None):
+                disp = getattr(target, "display_app_name", "") or getattr(target, "exe_name", "") or getattr(target, "title", "")
+                raise ValueError(f"当前对象「{disp}」不是文件资源管理器，已阻止回退到历史文件夹窗口")
+
+        # 3b. Real external associated application open & cross-window handoff
         if op == "open_external" or (prefer_external and op in ("open_document", "open_selected")):
             ex_target = target
             snap = self.uia.inspect_explorer(ex_target.hwnd, ex_target.pid)
-            if not (snap.ok and snap.is_explorer) and self.last_explorer_target is not None:
-                # Preserve folder context when user says "等一下，换成周报" after handing off to Notepad!
+            cur_cat = getattr(target, "app_category", "") or classify_app(
+                getattr(target, "exe_name", ""),
+                getattr(target, "title", ""),
+                getattr(target, "cls", ""),
+            )[0]
+            allow_hist_explorer = self.from_explorer_handoff or (
+                self.binding_mode == "none" and cur_cat != "chat"
+            )
+            if not (snap.ok and snap.is_explorer) and allow_hist_explorer and self.last_explorer_target is not None:
+                # Preserve folder context ONLY when we handed off from Explorer to a document editor (never chat/unrelated apps)!
                 cand = self.last_explorer_target
                 snap2 = self.uia.inspect_explorer(cand.hwnd, cand.pid)
                 if snap2.ok and snap2.is_explorer:
                     ex_target = cand
                     snap = snap2
+            if not (snap.ok and snap.is_explorer):
+                disp = getattr(target, "display_app_name", "") or getattr(target, "exe_name", "") or getattr(target, "title", "")
+                raise ValueError(f"当前对象「{disp}」不是文件资源管理器，已阻止回退到历史文件夹窗口")
             if snap.ok and snap.is_explorer:
                 self.last_explorer_target = ex_target
                 root_dir = self.auth_root or actor.auth_root or snap.folder_path
@@ -1171,7 +1544,14 @@ class UnifiedTaskController:
                 if not hr.ok or hr.target is None:
                     self._emit_pointer_for_target(ex_target, "failed", "未确认新窗口")
                     raise RuntimeError(hr.reason)
-                new_t = WindowInfo(hr.target.hwnd, hr.target.pid, hr.target.title, hr.target.cls)
+                new_t = WindowInfo(
+                    hr.target.hwnd, hr.target.pid, hr.target.title, hr.target.cls,
+                    exe_name=hr.target.exe_name, exe_path=hr.target.exe_path,
+                    app_category=hr.target.app_category, display_app_name=hr.target.display_app_name,
+                )
+                self.bind_target(new_t, mode="handoff", from_explorer_handoff=True)
+                self.last_explorer_target = ex_target
+                self.auth_root = root_dir
                 if self.on_target_rebound:
                     self.on_target_rebound(new_t, hr.identity_evidence)
                 self._emit_pointer_for_target(ex_target, "success", f"已切换至 {hr.target.title[:16]}")
@@ -1200,6 +1580,8 @@ class UnifiedTaskController:
                 except Cancelled:
                     raise
                 except Exception as uia_exc:
+                    if getattr(uia_exc, "outcome_unknown", False):
+                        raise
                     # Only a definitive miss permits another route. A label or
                     # localized message can contain arbitrary text, including an error code.
                     code = getattr(uia_exc, "uia_code", str(uia_exc))
@@ -1241,6 +1623,8 @@ class UnifiedTaskController:
                 raise RuntimeError("目标位置或缩放在授权后发生变化，已取消（未动系统鼠标）")
             sig_before = cdp.capture_signature() if cdp is not None else frame_chk.frame_fingerprint
             sx2, sy2 = frame_chk.client_rect_screen[0] + pt2[0], frame_chk.client_rect_screen[1] + pt2[1]
+            # Decoupled from unrelated foreground/focus: target identity (HWND+PID), geometry, DPI,
+            # occlusion, and child-HWND identity are still strictly verified before posting!
             ok, reason = self.submitter.submit_click(
                 token=token,
                 target_hwnd=target.hwnd,
@@ -1249,8 +1633,8 @@ class UnifiedTaskController:
                 auth_rect=frame_chk.client_rect_screen,
                 auth_dpi=frame_chk.dpi,
                 point_px=pt2,
-                auth_fg_hwnd=frame_chk.foreground_hwnd,
-                auth_focus_hwnd=frame_chk.focus_hwnd,
+                auth_fg_hwnd=None,
+                auth_focus_hwnd=None,
                 client_size=frame_chk.client_size,
             )
             receipt = self.submitter.last_receipt
@@ -1299,36 +1683,12 @@ class UnifiedTaskController:
                 "reason": "已投递独立窗口消息，但未检测到目标画面变化，已停止且未重试、未移动系统鼠标",
             }
 
-        # 6. Typing & Keys (Authorized chunked keyboard SendInput; NEVER moves system mouse!)
+        # 6. Drafts & Typing: ALWAYS prefer approved safe UIA fill (no overwrite, no focus steal, no auto-send!)
+        if op == "draft_message":
+            return self._safe_uia_fill_text(actor, step, token, is_draft=True)
+
         if op == "type":
-            if self.submitter.is_authorized_for(target.hwnd, kind="keyboard") or self._ensure_desktop_auth(
-                token, target, f"在「{getattr(target, 'title', '')}」当前焦点进行前景键盘输入（不移动系统鼠标）", kind="keyboard",
-            ):
-                if not self.wait_until_user_idle(token):
-                    self._emit_pointer_for_target(target, "paused_yield", "用户操作中，已让路")
-                    raise RuntimeError("用户正在操作，已让路")
-                ok, n_sent, reason = self.submitter.submit_text_chunked(
-                    token=token,
-                    target_hwnd=target.hwnd,
-                    target_pid=target.pid,
-                    text=val,
-                )
-                if not ok:
-                    self._emit_pointer_for_target(target, "failed", reason[:24])
-                    raise RuntimeError(reason)
-                self._emit_pointer_for_target(target, "success", f"已输入 {n_sent} 字")
-                return target, {"status": "typed_sendinput", "chars": n_sent}
-            # If user declined desktop keyboard input, only allow UIA ValuePattern on an EMPTY control
-            try:
-                u_info = self.uia.inspect_window(target.hwnd, target.pid)
-                if u_info.get("ok") and u_info.get("has_value_pattern") and int(u_info.get("doc_text_len") or 0) == 0:
-                    r = actor.perform(step, token)
-                    return target, r
-            except Cancelled:
-                raise
-            except Exception:
-                pass
-            raise ValueError("未授权在外部编辑器输入文字（且为保护已有内容，不覆盖写入）")
+            return self._safe_uia_fill_text(actor, step, token, is_draft=False)
 
         if op == "key":
             if val in {"回车", "删除", "保存", "退格"}:
@@ -1358,6 +1718,8 @@ class UnifiedTaskController:
             except Cancelled:
                 raise
             except Exception as uia_exc:
+                if getattr(uia_exc, "outcome_unknown", False):
+                    raise
                 if getattr(uia_exc, "uia_code", str(uia_exc)) != "uia_scroll_unsupported":
                     raise
             frame = self.capture_observed_frame(target)
@@ -1391,8 +1753,8 @@ class UnifiedTaskController:
                 auth_rect=crect,
                 auth_dpi=frame_chk.dpi,
                 delta=delta,
-                auth_fg_hwnd=frame_chk.foreground_hwnd,
-                auth_focus_hwnd=frame_chk.focus_hwnd,
+                auth_fg_hwnd=None,
+                auth_focus_hwnd=None,
                 client_size=frame_chk.client_size,
             )
             receipt = self.submitter.last_receipt
