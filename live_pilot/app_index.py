@@ -639,50 +639,173 @@ class AppIndex:
         return True, f"launched:{tgt}"
 
 
-def activate_window_hwnd(hwnd: int, pid: int, token: Any = None, *, timeout_s: float = 1.2) -> bool:
-    """Restore & bring a specific window to foreground WITHOUT touching the user's mouse cursor."""
-    if token is not None:
-        check(token)
+def _is_same_pid(hwnd: int, expected_pid: int) -> bool:
     if not hasattr(ctypes, "windll") or not hwnd:
         return False
     api = ctypes.windll.user32
     wh = wintypes.HWND(int(hwnd))
     if not api.IsWindow(wh):
         return False
+    if not expected_pid:
+        return True
     actual_pid = wintypes.DWORD(0)
     api.GetWindowThreadProcessId(wh, ctypes.byref(actual_pid))
-    if pid and int(actual_pid.value) != int(pid):
-        return False
-    if api.IsIconic(wh):
-        api.ShowWindow(wh, 9)  # SW_RESTORE (synchronous so visibility check is immediate!)
+    return int(actual_pid.value) == int(expected_pid)
+
+
+def get_window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    if not hasattr(ctypes, "windll") or not hwnd:
+        return None
+    rc = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(int(hwnd)), ctypes.byref(rc)):
+        return None
+    if rc.right <= rc.left or rc.bottom <= rc.top:
+        return None
+    return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+
+
+def _set_foreground_bypass_lock(wh: wintypes.HWND, target_hwnd: int) -> None:
+    """Bring `wh` to top & foreground using documented thread-input attach (ZERO mouse/key injection)."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    try:
+        user32.AllowSetForegroundWindow(ctypes.c_int(-1))  # ASFW_ANY (best effort)
+    except Exception:
+        pass
+
+    user32.SetForegroundWindow(wh)
+    if int(user32.GetForegroundWindow() or 0) == target_hwnd:
+        return
+
+    fg = user32.GetForegroundWindow()
+    cur_tid = int(kernel32.GetCurrentThreadId())
+    fg_tid = int(user32.GetWindowThreadProcessId(fg, None)) if fg else 0
+    tgt_tid = int(user32.GetWindowThreadProcessId(wh, None))
+    attached: List[int] = []
+    try:
+        for tid in (fg_tid, tgt_tid):
+            if tid and tid != cur_tid and tid not in attached:
+                if user32.AttachThreadInput(cur_tid, tid, True):
+                    attached.append(tid)
+        # Pulse Z-order only when target is not already topmost, so we never strip WS_EX_TOPMOST
+        ex_style = int(user32.GetWindowLongW(wh, -20))  # GWL_EXSTYLE
+        flags = 0x0001 | 0x0002 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        if not (ex_style & 0x00000008):  # WS_EX_TOPMOST
+            user32.SetWindowPos(wh, wintypes.HWND(-1), 0, 0, 0, 0, flags)
+            user32.SetWindowPos(wh, wintypes.HWND(-2), 0, 0, 0, 0, flags)
+        user32.BringWindowToTop(wh)
+        user32.SetForegroundWindow(wh)
+    finally:
+        for tid in reversed(attached):
+            try:
+                user32.AttachThreadInput(cur_tid, tid, False)
+            except Exception:
+                pass
+
+
+def activate_window_hwnd(hwnd: int, pid: int, token: Any = None, *, timeout_s: float = 1.5) -> bool:
+    """Restore & bring a specific window to the ACTUAL foreground WITHOUT touching the user's mouse."""
     if token is not None:
         check(token)
-    if int(api.GetForegroundWindow() or 0) != int(hwnd):
-        api.SetForegroundWindow(wh)
+    if not _is_same_pid(hwnd, pid):
+        return False
+    api = ctypes.windll.user32
+    wh = wintypes.HWND(int(hwnd))
+    target_hwnd = int(hwnd)
+    if api.IsIconic(wh):
+        api.ShowWindow(wh, 9)  # SW_RESTORE
+    if token is not None:
+        check(token)
+    if int(api.GetForegroundWindow() or 0) != target_hwnd:
+        _set_foreground_bypass_lock(wh, target_hwnd)
     deadline = time.monotonic() + timeout_s
+    retried_attach = False
     while time.monotonic() < deadline:
         if token is not None:
             check(token)
-        if int(api.GetForegroundWindow() or 0) == int(hwnd) and not api.IsIconic(wh) and api.IsWindowVisible(wh):
+        if not _is_same_pid(hwnd, pid):
+            return False
+        if int(api.GetForegroundWindow() or 0) == target_hwnd and not api.IsIconic(wh) and api.IsWindowVisible(wh):
             return True
+        if not retried_attach and (deadline - time.monotonic()) < timeout_s * 0.5:
+            retried_attach = True
+            _set_foreground_bypass_lock(wh, target_hwnd)
         if token is not None:
             token.wait(0.05)
         else:
             time.sleep(0.05)
-    # Also accept restored + visible even if Windows foreground lock prevented focus steal
-    return bool(api.IsWindowVisible(wh) and not api.IsIconic(wh))
+    # Honest result: NEVER claim "activated" when the window remained behind another window!
+    return bool(
+        int(api.GetForegroundWindow() or 0) == target_hwnd
+        and api.IsWindowVisible(wh)
+        and not api.IsIconic(wh)
+    )
 
 
 def minimize_window_hwnd(hwnd: int, pid: int) -> bool:
-    if not hasattr(ctypes, "windll") or not hwnd:
+    if not _is_same_pid(hwnd, pid):
         return False
-    api = ctypes.windll.user32
-    wh = wintypes.HWND(int(hwnd))
-    if not api.IsWindow(wh):
-        return False
-    actual_pid = wintypes.DWORD(0)
-    api.GetWindowThreadProcessId(wh, ctypes.byref(actual_pid))
-    if pid and int(actual_pid.value) != int(pid):
-        return False
-    api.ShowWindowAsync(wh, 6)  # SW_MINIMIZE
+    ctypes.windll.user32.ShowWindowAsync(wintypes.HWND(int(hwnd)), 6)  # SW_MINIMIZE
     return True
+
+
+def close_window_hwnd(hwnd: int, pid: int, token: Any = None, *, timeout_s: float = 1.5) -> Tuple[bool, str]:
+    """Politely close a window via WM_CLOSE (ZERO mouse injection, ZERO process force-kill).
+
+    Returns `(closed, status)` where status is one of:
+    - `"closed"`: window handle is gone.
+    - `"prompted"`: same-PID modal/owned popup appeared (e.g. unsaved changes prompt).
+    - `"still_open"`: window ignored WM_CLOSE or hid to tray.
+    - `"not_found"`: invalid hwnd or pid mismatch.
+    - `"blocked_self"`: refused to close Live Pilot's own process window.
+    """
+    if token is not None:
+        check(token)
+    if not _is_same_pid(hwnd, pid):
+        return False, "not_found"
+    api = ctypes.windll.user32
+    actual_pid = wintypes.DWORD(0)
+    api.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(actual_pid))
+    if int(actual_pid.value) == os.getpid():
+        return False, "blocked_self"
+    wh = wintypes.HWND(int(hwnd))
+    if api.IsIconic(wh):
+        api.ShowWindow(wh, 9)  # SW_RESTORE so user sees any unsaved-changes dialog
+    api.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    api.PostMessageW.restype = wintypes.BOOL
+    posted = bool(api.PostMessageW(wh, 0x0010, 0, 0))  # WM_CLOSE
+    if not posted:
+        return False, "post_failed"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if token is not None:
+            check(token)
+        if not api.IsWindow(wh):
+            return True, "closed"
+        fg = int(api.GetForegroundWindow() or 0)
+        if fg and fg != int(hwnd):
+            fg_pid = wintypes.DWORD(0)
+            api.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(fg_pid))
+            if int(fg_pid.value) == int(actual_pid.value):
+                # Same process popped up a dialog (e.g. Save/Confirm) or switched owner window
+                return False, "prompted"
+        if token is not None:
+            token.wait(0.05)
+        else:
+            time.sleep(0.05)
+    if not api.IsWindow(wh):
+        return True, "closed"
+    return False, "still_open"

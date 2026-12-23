@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .app_handoff import WindowInfo
-from .app_index import AppIndex, activate_window_hwnd, minimize_window_hwnd
+from .app_index import (
+    AppIndex,
+    activate_window_hwnd,
+    close_window_hwnd,
+    get_window_rect,
+    minimize_window_hwnd,
+)
 from .assistant_local import check
 from .doc_actions import READABLE_EXTS, read_document_safe, validate_safe_path
 from .observers.pure_visual_pilot import get_window_pid
@@ -511,8 +517,9 @@ def build_default_tool_registry(
                         new_win = exact[0]
                 break
         if new_win is not None:
+            activated = activate_window_hwnd(new_win.hwnd, new_win.pid, token, timeout_s=1.2)
             screen_agent.bind_window(new_win)
-            return ToolResult(True, "launched", verified=True, side_effect=True, data={"info": info, "hwnd": new_win.hwnd, "pid": new_win.pid, "title": new_win.title[:60], "exe": new_win.exe_name})
+            return ToolResult(True, "launched", verified=True, side_effect=True, data={"info": info, "hwnd": new_win.hwnd, "pid": new_win.pid, "title": new_win.title[:60], "exe": new_win.exe_name, "foreground": activated})
         return ToolResult(True, "launched_pending_window", verified=False, side_effect=True, data={"info": info})
 
     def _h_activate_window(args: Dict[str, Any], token: Any) -> ToolResult:
@@ -523,7 +530,14 @@ def build_default_tool_registry(
         ok = activate_window_hwnd(win.hwnd, win.pid, token)
         screen_agent.bind_window(win)
         app_index.record_mention(win.display_app_name or win.title[:20])
-        return ToolResult(ok, "activated" if ok else "activate_unconfirmed", verified=ok, side_effect=True, data={"hwnd": win.hwnd, "pid": win.pid, "title": win.title[:60], "app": win.display_app_name})
+        return ToolResult(
+            ok,
+            "activated" if ok else "foreground_blocked",
+            verified=ok,
+            side_effect=True,
+            data={"hwnd": win.hwnd, "pid": win.pid, "title": win.title[:60], "app": win.display_app_name},
+            error="" if ok else "已尝试置前，但 Windows 前台锁或权限限制阻止了该窗口获取焦点（未移动用户鼠标）",
+        )
 
     def _h_minimize_window(args: Dict[str, Any], _token: Any) -> ToolResult:
         win, err = _resolve_win_arg(int(args.get("hwnd") or 0), str(args.get("query") or ""))
@@ -531,6 +545,35 @@ def build_default_tool_registry(
             return ToolResult(False, "not_found", error=err)
         ok = minimize_window_hwnd(win.hwnd, win.pid)
         return ToolResult(ok, "minimized" if ok else "failed", verified=ok, side_effect=True, data={"hwnd": win.hwnd, "title": win.title[:60]})
+
+    def _h_close_window(args: Dict[str, Any], token: Any) -> ToolResult:
+        raw_hwnd = int(args.get("hwnd") or 0)
+        excl = set(exclude_hwnds_getter())
+        if raw_hwnd and raw_hwnd in excl:
+            return ToolResult(False, "blocked_self", error="不能关闭 Live Pilot 自身窗口")
+        win, err = _resolve_win_arg(raw_hwnd, str(args.get("query") or ""))
+        if win is None:
+            return ToolResult(False, "not_found", error=err)
+        if int(win.hwnd) in excl:
+            return ToolResult(False, "blocked_self", error="不能关闭 Live Pilot 自身窗口")
+        on_status("正在关闭窗口")
+        rect = get_window_rect(win.hwnd)
+        if rect is not None and rect[0] > -10000 and rect[1] > -10000 and hasattr(screen_agent, "on_point"):
+            # Animate Pilot's own colored pointer to the target window's top-right × button
+            cx = max(rect[0] + 10, rect[2] - 22)
+            cy = rect[1] + 18
+            try:
+                screen_agent.on_point(cx, cy, "click", "关闭", (cx - 18, cy - 14, cx + 18, cy + 14))
+            except Exception:
+                pass
+        closed, status = close_window_hwnd(win.hwnd, win.pid, token)
+        if status == "closed":
+            if getattr(screen_agent, "active_target", None) and int(screen_agent.active_target.hwnd) == int(win.hwnd):
+                screen_agent.active_target = None
+            return ToolResult(True, "closed", verified=True, side_effect=True, data={"hwnd": win.hwnd, "title": win.title[:60], "app": win.display_app_name, "delivery": "wm_close", "system_mouse_injected": False})
+        if status == "prompted":
+            return ToolResult(False, "prompted", verified=False, side_effect=True, data={"hwnd": win.hwnd, "title": win.title[:60], "delivery": "wm_close"}, error="已发送关闭请求，目标应用弹出了确认/保存对话框，请用户自行确认")
+        return ToolResult(False, status, verified=False, side_effect=True, data={"hwnd": win.hwnd, "title": win.title[:60], "delivery": "wm_close"}, error="已发送关闭请求，但窗口仍未关闭（可能最小化到托盘或忽略 WM_CLOSE，未强杀进程、未动系统鼠标）")
 
     def _h_switch_window(args: Dict[str, Any], _token: Any) -> ToolResult:
         hwnd = int(args.get("hwnd") or 0)
@@ -564,6 +607,7 @@ def build_default_tool_registry(
     reg.register(ToolSpec("activate_window", "Restore and bring a target window to the foreground (prefer passing query=title/app name; NEVER moves user mouse).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_activate_window, side_effect=True, progress_label="正在切换窗口"))
     reg.register(ToolSpec("restore_window", "Restore a minimized window to normal visibility (prefer passing query=title/app name).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_activate_window, side_effect=True))
     reg.register(ToolSpec("minimize_window", "Minimize a target window (prefer passing query=title/app name).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_minimize_window, side_effect=True))
+    reg.register(ToolSpec("close_window", "Politely close a target application window (animates Pilot pointer to × and sends WM_CLOSE; never force-kills or moves user mouse).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_close_window, side_effect=True, progress_label="正在关闭窗口"))
     reg.register(ToolSpec("switch_window", "Bind Pilot's independent target pointer to an open window without stealing foreground or moving OS mouse.", {"type": "object", "properties": {"hwnd": {"type": "integer"}, "query": {"type": "string"}}}, _h_switch_window))
     reg.register(ToolSpec("list_application_windows", "List all open windows belonging to an app query.", {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}, _h_list_windows))
 

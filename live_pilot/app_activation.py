@@ -157,23 +157,6 @@ def launch_installed(app_id, token):
 
 
 def show_window(win, token):
-    api = ctypes.windll.user32
-    hwnd = wintypes.HWND(win.hwnd)
-    check(token)
-    if get_window_pid(win.hwnd) != win.pid:
-        return False
-    if api.IsIconic(hwnd):
-        api.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
-    check(token)
-    if api.GetForegroundWindow() != win.hwnd:
-        api.SetForegroundWindow(hwnd)
-    deadline = time.monotonic() + 1.2
-    while time.monotonic() < deadline:
-        check(token)
-        if get_window_pid(win.hwnd) != win.pid:
-            return False
-        if api.GetForegroundWindow() == win.hwnd and not api.IsIconic(hwnd) and api.IsWindowVisible(hwnd):
-            return True
-        token.wait(0.05)
-    return False
+    from .app_index import activate_window_hwnd
+    return activate_window_hwnd(win.hwnd, win.pid, token, timeout_s=1.5)
 

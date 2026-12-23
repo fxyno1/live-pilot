@@ -77,7 +77,7 @@ class ToolRegistryAndBrainTests(unittest.TestCase):
             "observe_screen", "capture_region", "get_active_window", "list_windows", "inspect_window",
             "list_ui_elements", "read_screen_text", "locate_element", "locate_icon", "get_recent_actions",
             "wait_for_change", "search_apps", "search_running_apps", "launch_application", "activate_window",
-            "restore_window", "minimize_window", "switch_window", "move_pointer", "click", "double_click",
+            "restore_window", "minimize_window", "close_window", "switch_window", "move_pointer", "click", "double_click",
             "right_click", "scroll", "drag", "hover", "invoke_control", "select_item", "find_input_element",
             "inspect_text_field", "type_text", "press_key", "hotkey", "find_text", "search_files",
             "list_directory", "read_document", "open_file", "open_folder", "search_document_text", "reply_user",
@@ -185,6 +185,42 @@ class ToolRegistryAndBrainTests(unittest.TestCase):
         res = reg.execute("scroll", {"direction": "down", "notches": 3}, threading.Event())
         self.assertTrue(res.ok)
         self.assertEqual(sa.run_command.call_args.args[0].notches, 3)
+
+    def test_close_window_blocks_self_and_animates_pilot_pointer(self):
+        from unittest.mock import patch
+        win = WindowInfo(777, 9999, "TempCloseApp", "TkTopLevel", False, "temp.exe", "", "other", "TempCloseApp")
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [win])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(
+            app_index=idx,
+            screen_agent=sa,
+            uia=Mock(),
+            grounder=Mock(),
+            recent_actions_getter=lambda: [],
+            exclude_hwnds_getter=lambda: {777},
+        )
+        blocked = reg.execute("close_window", {"hwnd": 777}, threading.Event())
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.status, "blocked_self")
+
+        reg2 = build_default_tool_registry(
+            app_index=idx,
+            screen_agent=sa,
+            uia=Mock(),
+            grounder=Mock(),
+            recent_actions_getter=lambda: [],
+        )
+        with patch("live_pilot.tool_registry.get_window_rect", return_value=(100, 100, 500, 400)), \
+             patch("live_pilot.tool_registry.close_window_hwnd", return_value=(True, "closed")):
+            ok_res = reg2.execute("close_window", {"query": "TempCloseApp"}, threading.Event())
+        self.assertTrue(ok_res.ok)
+        self.assertEqual(ok_res.status, "closed")
+        self.assertEqual(ok_res.data["delivery"], "wm_close")
+        self.assertFalse(ok_res.data["system_mouse_injected"])
+        sa.on_point.assert_called_once()
+        self.assertEqual(sa.on_point.call_args.args[0], 478)
+        self.assertEqual(sa.on_point.call_args.args[1], 118)
 
 
 if __name__ == "__main__":
