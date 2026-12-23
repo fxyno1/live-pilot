@@ -1,6 +1,6 @@
 # Live Pilot
 
-Windows 桌面协作助手。桌面入口在 [LivePilot.pyw](LivePilot.pyw)，主界面在 [assistant_app.py](live_pilot/assistant_app.py)。可以用文字或语音下达指令，让 Pilot 指向目标、查找文档内容或操作支持的窗口。
+Windows 桌面协作助手。双击 [LivePilot.pyw](LivePilot.pyw) 打开[全屏浮层和底部操作条](live_pilot/skydive_overlay_app.py)。可以用文字或语音下达指令，让 Pilot 指向目标、查找文档内容或操作支持的窗口。启动参数 `--classic` 可打开原有的[窗口界面](live_pilot/assistant_app.py)。
 
 ## 启动桌面助手
 
@@ -8,7 +8,7 @@ Windows 桌面协作助手。桌面入口在 [LivePilot.pyw](LivePilot.pyw)，�
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m live_pilot.assistant_app
+python -m live_pilot.skydive_overlay_app
 ```
 
 启动前请检查以下本机依赖。
@@ -21,12 +21,16 @@ python -m live_pilot.assistant_app
 
 ## 操作和验证
 
+新版通过 [ScreenAgent](live_pilot/screen_agent.py) 将指针绘制和窗口操作分开。可说“切到记事本，然后向下滚动”。连续操作遇到重复动作或无响应会停止。视觉模型默认最多执行 5 步，单步推理超时 16 秒，规划循环预算 35 秒。
+
+可见窗口验收使用临时 Win32 窗口和显式注册的独立 Chrome 本地页。并行操作用例向输入监视器提供模拟移动通知。普通浏览器窗口的兼容性取决于控件和窗口消息支持。
+
 “帮我指一下”只显示位置。点击或滚动优先调用控件，也可向支持的窗口投递消息，不调用系统鼠标代替。普通浏览器和部分自绘控件可能忽略窗口消息。前景键盘输入需要单独授权，连续按两次 Esc 可急停。
 
 以下命令运行指针相关的隔离测试。浏览器用例需要本机 Chrome，使用临时配置和本地测试页。部分历史测试写有原开发机路径，需要在原目录或调整路径后运行。
 
 ```powershell
-python -m unittest tests.test_pointer_continuation tests.test_independent_pointer -v
+python -m unittest tests.test_screen_agent tests.test_pointer_continuation tests.test_independent_pointer -v
 ```
 
 `scripts/v03_live_accept.py` 是历史真机验收脚本，涉及桌面输入。它不属于上面的隔离测试。

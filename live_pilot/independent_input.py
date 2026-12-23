@@ -37,9 +37,14 @@ _kernel32 = ctypes.windll.kernel32 if hasattr(ctypes, "windll") else None
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_RBUTTONDBLCLK = 0x0206
 WM_MOUSEWHEEL = 0x020A
 
 MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
 CWP_SKIPINVISIBLE = 0x0001
 CWP_SKIPDISABLED = 0x0002
 CWP_SKIPTRANSPARENT = 0x0004
@@ -219,6 +224,8 @@ class DirectWindowMessageDriver:
         self,
         resolved: ResolvedChildTarget,
         *,
+        button: str = "left",
+        clicks: int = 1,
         pre_check: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> DeliveryReceipt:
         if not resolved.ok or not resolved.child_hwnd:
@@ -227,9 +234,21 @@ class DirectWindowMessageDriver:
                 resolved.root_hwnd, resolved.child_hwnd, resolved.child_class, resolved.local_xy,
                 0, f"not_sent:{resolved.reason or 'child_unresolved'}",
             )
+        if button not in ("left", "right") or clicks not in (1, 2):
+            return DeliveryReceipt(
+                "post_message", False, False, False, False,
+                resolved.root_hwnd, resolved.child_hwnd, resolved.child_class, resolved.local_xy,
+                0, f"not_sent:unsupported_click:{button}x{clicks}",
+            )
         ch = resolved.child_hwnd
         lx, ly = resolved.local_xy
         lp = _makelparam(lx, ly)
+        if button == "right":
+            dn_msg, dbl_msg, up_msg, mk = WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, MK_RBUTTON
+            dn_lbl, dbl_lbl, up_lbl = "wm_rbuttondown", "wm_rbuttondblclk", "wm_rbuttonup"
+        else:
+            dn_msg, dbl_msg, up_msg, mk = WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON
+            dn_lbl, dbl_lbl, up_lbl = "wm_lbuttondown", "wm_lbuttondblclk", "wm_lbuttonup"
 
         # Hover notification helps owner-drawn/custom controls update hit-test without moving system cursor.
         ok_mv, err_mv = _post_message(ch, WM_MOUSEMOVE, 0, lp)
@@ -249,31 +268,65 @@ class DirectWindowMessageDriver:
                     0, why_pre or "not_sent:precheck_failed",
                 )
 
-        ok_dn, err_dn = _post_message(ch, WM_LBUTTONDOWN, MK_LBUTTON, lp)
+        ok_dn, err_dn = _post_message(ch, dn_msg, mk, lp)
         if not ok_dn:
             return DeliveryReceipt(
                 "post_message", False, False, False, False,
                 resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
-                err_dn, self._err_reason("not_sent:wm_lbuttondown", err_dn),
+                err_dn, self._err_reason(f"not_sent:{dn_lbl}", err_dn),
             )
 
         if pre_check is not None:
             ok_mid, why_mid = pre_check()
             if not ok_mid:
-                _post_message(ch, WM_LBUTTONUP, 0, lp)
+                _post_message(ch, up_msg, 0, lp)
                 return DeliveryReceipt(
                     "post_message", False, True, True, False,
                     resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
                     0, f"partial_post_message:aborted_after_down:{why_mid}",
                 )
 
-        ok_up, err_up = _post_message(ch, WM_LBUTTONUP, 0, lp)
+        ok_up, err_up = _post_message(ch, up_msg, 0, lp)
         if not ok_up:
             return DeliveryReceipt(
                 "post_message", False, True, True, False,
                 resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
-                err_up, self._err_reason("partial_post_message:wm_lbuttonup", err_up),
+                err_up, self._err_reason(f"partial_post_message:{up_lbl}", err_up),
             )
+
+        if clicks == 2:
+            time.sleep(0.02)
+            if pre_check is not None:
+                ok_pre2, why_pre2 = pre_check()
+                if not ok_pre2:
+                    return DeliveryReceipt(
+                        "post_message", False, True, True, False,
+                        resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
+                        0, f"partial_post_message:aborted_before_dblclk:{why_pre2}",
+                    )
+            ok_dn2, err_dn2 = _post_message(ch, dbl_msg, mk, lp)
+            if not ok_dn2:
+                return DeliveryReceipt(
+                    "post_message", False, True, True, False,
+                    resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
+                    err_dn2, self._err_reason(f"partial_post_message:{dbl_lbl}", err_dn2),
+                )
+            if pre_check is not None:
+                ok_mid2, why_mid2 = pre_check()
+                if not ok_mid2:
+                    _post_message(ch, up_msg, 0, lp)
+                    return DeliveryReceipt(
+                        "post_message", False, True, True, False,
+                        resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
+                        0, f"partial_post_message:aborted_after_dblclk:{why_mid2}",
+                    )
+            ok_up2, err_up2 = _post_message(ch, up_msg, 0, lp)
+            if not ok_up2:
+                return DeliveryReceipt(
+                    "post_message", False, True, True, False,
+                    resolved.root_hwnd, ch, resolved.child_class, (lx, ly),
+                    err_up2, self._err_reason(f"partial_post_message:{up_lbl}_2", err_up2),
+                )
 
         return DeliveryReceipt(
             "post_message", True, True, False, False,
@@ -281,16 +334,19 @@ class DirectWindowMessageDriver:
             0, "posted_unverified:post_message",
         )
 
-    def release_held_mouse(self, child_hwnd: int, local_xy: Tuple[int, int]) -> bool:
+    def release_held_mouse(self, child_hwnd: int, local_xy: Tuple[int, int], *, button: str = "left") -> bool:
         if not child_hwnd:
             return False
-        ok, _ = _post_message(int(child_hwnd), WM_LBUTTONUP, 0, _makelparam(local_xy[0], local_xy[1]))
+        up_msg = WM_RBUTTONUP if button == "right" else WM_LBUTTONUP
+        ok, _ = _post_message(int(child_hwnd), up_msg, 0, _makelparam(local_xy[0], local_xy[1]))
         return ok
 
     def post_wheel(
         self,
         resolved: ResolvedChildTarget,
         delta: int,
+        *,
+        pre_check: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> DeliveryReceipt:
         if not resolved.ok or not resolved.child_hwnd:
             return DeliveryReceipt(
@@ -298,6 +354,14 @@ class DirectWindowMessageDriver:
                 resolved.root_hwnd, resolved.child_hwnd, resolved.child_class, resolved.local_xy,
                 0, f"not_sent:{resolved.reason or 'child_unresolved'}",
             )
+        if pre_check is not None:
+            ok_pre, why_pre = pre_check()
+            if not ok_pre:
+                return DeliveryReceipt(
+                    "post_message", False, False, False, False,
+                    resolved.root_hwnd, resolved.child_hwnd, resolved.child_class, resolved.local_xy,
+                    0, why_pre or "not_sent:precheck_failed",
+                )
         # Per Win32 spec, WM_MOUSEWHEEL lParam carries SCREEN coordinates.
         sx, sy = resolved.screen_xy
         ok, err = _post_message(resolved.child_hwnd, WM_MOUSEWHEEL, _make_wheel_wparam(delta), _makelparam(sx, sy))
@@ -432,17 +496,56 @@ class IsolatedBrowserCdpBackend:
         self._bound_viewport = vp
         return True, st, ""
 
+    def screen_to_css(
+        self,
+        screen_xy: Tuple[int, int],
+        client_rect_screen: Tuple[int, int, int, int],
+        *,
+        state: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, Tuple[float, float], str]:
+        """Map physical desktop coordinates inside a browser client rect to CSS viewport coordinates."""
+        st = state
+        if st is None:
+            ok_id, st, err_id = self.verify_identity()
+            if not ok_id:
+                return False, (0.0, 0.0), err_id
+        vp = st.get("viewport") or (0, 0)
+        vw, vh = int(vp[0] or 0), int(vp[1] or 0)
+        dpr = max(0.25, float(st.get("dpr") or 1.0))
+        cl, ct, cr, cb = client_rect_screen
+        cw, ch = cr - cl, cb - ct
+        if vw <= 0 or vh <= 0 or cw <= 0 or ch <= 0:
+            return False, (0.0, 0.0), "not_sent:cdp_viewport_invalid"
+        vp_phys_w = vw * dpr
+        vp_phys_h = vh * dpr
+        # Headless or exact-matched viewport has zero chrome offset; visible Chromium places tabs/toolbar above content.
+        if abs(cw - vw) <= 2 and abs(ch - vh) <= 2 and abs(dpr - 1.0) < 0.01:
+            css_x = float(screen_xy[0] - cl)
+            css_y = float(screen_xy[1] - ct)
+        else:
+            left_off = max(0.0, (cw - vp_phys_w) / 2.0)
+            top_off = max(0.0, ch - vp_phys_h)
+            css_x = (float(screen_xy[0] - cl) - left_off) / dpr
+            css_y = (float(screen_xy[1] - ct) - top_off) / dpr
+        if not (0.0 <= css_x < float(vw) and 0.0 <= css_y < float(vh)):
+            return False, (css_x, css_y), "not_sent:cdp_point_out_of_viewport"
+        return True, (css_x, css_y), ""
+
     def dispatch_click(
         self,
         target_hwnd: int,
         css_x: float,
         css_y: float,
         *,
+        button: str = "left",
+        clicks: int = 1,
         pre_check: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> DeliveryReceipt:
         import websockets
 
         lx, ly = int(round(css_x)), int(round(css_y))
+        if button not in ("left", "right") or clicks not in (1, 2):
+            return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, f"not_sent:unsupported_click:{button}x{clicks}")
         ok_id, st, err_id = self.verify_identity()
         if not ok_id:
             return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, err_id)
@@ -457,6 +560,7 @@ class IsolatedBrowserCdpBackend:
 
         async def _send_click() -> DeliveryReceipt:
             pressed = False
+            any_sent = False
             try:
                 async with websockets.connect(self.ws_url, open_timeout=self.timeout_s, close_timeout=1.5) as ws:
                     async def _cmd(method: str, params: Dict[str, Any]) -> None:
@@ -471,40 +575,60 @@ class IsolatedBrowserCdpBackend:
                                 return
 
                     await _cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": css_x, "y": css_y})
-                    if pre_check is not None:
-                        ok_p, why_p = pre_check()
-                        if not ok_p:
-                            return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, why_p or "not_sent:precheck_failed")
-
-                    await _cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": css_x, "y": css_y, "button": "left", "clickCount": 1})
-                    pressed = True
-                    await _cmd("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": css_x, "y": css_y, "button": "left", "clickCount": 1})
+                    for click_idx in range(1, clicks + 1):
+                        if pre_check is not None:
+                            ok_p, why_p = pre_check()
+                            if not ok_p:
+                                if any_sent:
+                                    return DeliveryReceipt("isolated_cdp", False, True, True, False, target_hwnd, 0, "CDP", (lx, ly), 0, f"partial_cdp_click:aborted_before_click_{click_idx}:{why_p}")
+                                return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, why_p or "not_sent:precheck_failed")
+                        await _cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": css_x, "y": css_y, "button": button, "clickCount": click_idx})
+                        pressed = True
+                        any_sent = True
+                        await _cmd("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": css_x, "y": css_y, "button": button, "clickCount": click_idx})
+                        pressed = False
                     return DeliveryReceipt("isolated_cdp", True, True, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, "posted_unverified:isolated_cdp")
             except Exception as exc:
-                if pressed:
-                    try:
-                        self.release_held_mouse(css_x, css_y)
-                    except Exception:
-                        pass
+                if pressed or any_sent:
+                    if pressed:
+                        try:
+                            self.release_held_mouse(css_x, css_y, button=button)
+                        except Exception:
+                            pass
                     return DeliveryReceipt("isolated_cdp", False, True, True, False, target_hwnd, 0, "CDP", (lx, ly), 0, f"partial_cdp_click:{exc}")
                 return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, f"not_sent:cdp_click_failed:{exc}")
 
         return asyncio.run(_send_click())
 
-    def release_held_mouse(self, css_x: float = 0.0, css_y: float = 0.0) -> bool:
+    def release_held_mouse(self, css_x: float = 0.0, css_y: float = 0.0, *, button: str = "left") -> bool:
         try:
             self._run_seq([
-                ("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": css_x, "y": css_y, "button": "left", "clickCount": 1})
+                ("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": css_x, "y": css_y, "button": button, "clickCount": 1})
             ])
             return True
         except Exception:
             return False
 
-    def dispatch_wheel(self, target_hwnd: int, css_x: float, css_y: float, delta_y: float) -> DeliveryReceipt:
+    def dispatch_wheel(
+        self,
+        target_hwnd: int,
+        css_x: float,
+        css_y: float,
+        delta_y: float,
+        *,
+        pre_check: Optional[Callable[[], Tuple[bool, str]]] = None,
+    ) -> DeliveryReceipt:
         lx, ly = int(round(css_x)), int(round(css_y))
         ok_id, st, err_id = self.verify_identity()
         if not ok_id:
             return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, err_id)
+        vp = st["viewport"]
+        if not (0 <= css_x < vp[0] and 0 <= css_y < vp[1]):
+            return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, "not_sent:cdp_point_out_of_viewport")
+        if pre_check is not None:
+            ok_pre, why_pre = pre_check()
+            if not ok_pre:
+                return DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (lx, ly), 0, why_pre or "not_sent:precheck_failed")
         try:
             self._run_seq([
                 ("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": css_x, "y": css_y, "deltaX": 0, "deltaY": float(delta_y)})

@@ -255,8 +255,8 @@ class UnifiedInputSubmitter:
         self.in_flight_send = False
         self.partial_receipt_frozen = False
         self._held_vks: List[int] = []
-        self._held_post_mouse: List[Tuple[int, Tuple[int, int]]] = []
-        self._held_cdp_mouse: List[Tuple[IsolatedBrowserCdpBackend, float, float]] = []
+        self._held_post_mouse: List[Tuple[int, Tuple[int, int], str]] = []
+        self._held_cdp_mouse: List[Tuple[IsolatedBrowserCdpBackend, float, float, str]] = []
         self._cdp_sessions: Dict[int, IsolatedBrowserCdpBackend] = {}
         self.auth = DesktopAuthorization()
         self.send_log: List[Dict[str, Any]] = []
@@ -344,11 +344,23 @@ class UnifiedInputSubmitter:
             self._held_post_mouse.clear()
             cdp_mouse = list(reversed(self._held_cdp_mouse))
             self._held_cdp_mouse.clear()
-        for child_hwnd, local_xy in post_mouse:
-            if self.direct_mouse_driver.release_held_mouse(child_hwnd, local_xy):
+        for entry in post_mouse:
+            child_hwnd, local_xy = entry[0], entry[1]
+            btn = entry[2] if len(entry) > 2 else "left"
+            try:
+                ok_rel = self.direct_mouse_driver.release_held_mouse(child_hwnd, local_xy, button=btn)
+            except TypeError:
+                ok_rel = self.direct_mouse_driver.release_held_mouse(child_hwnd, local_xy)
+            if ok_rel:
                 released += 1
-        for backend, cx, cy in cdp_mouse:
-            if backend.release_held_mouse(cx, cy):
+        for entry in cdp_mouse:
+            backend, cx, cy = entry[0], entry[1], entry[2]
+            btn = entry[3] if len(entry) > 3 else "left"
+            try:
+                ok_rel = backend.release_held_mouse(cx, cy, button=btn)
+            except TypeError:
+                ok_rel = backend.release_held_mouse(cx, cy)
+            if ok_rel:
                 released += 1
         evts: List[_INPUT] = []
         for vk in vks:
@@ -359,6 +371,19 @@ class UnifiedInputSubmitter:
             released += sent
         self.cursor_guard.restore()
         return released
+
+    @staticmethod
+    def _is_user_pressing_inside_window(target_hwnd: int) -> bool:
+        if _user32 is None or not target_hwnd:
+            return False
+        if not any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2)):
+            return False
+        pt = ctypes.wintypes.POINT()
+        if not _user32.GetCursorPos(ctypes.byref(pt)):
+            return False
+        hit = _user32.WindowFromPoint(pt)
+        root = int(_user32.GetAncestor(hit, 2) or hit or 0) if hit else 0
+        return root == int(target_hwnd)
 
     def _preflight_and_enter(
         self,
@@ -375,13 +400,17 @@ class UnifiedInputSubmitter:
         auth_fg_hwnd: Optional[int] = None,
         auth_focus_hwnd: Optional[int] = None,
         require_visible: bool = True,
+        allow_parallel_user_mouse: bool = False,
     ) -> Tuple[bool, str]:
         check(token)
         if self.gate.frozen or self.partial_receipt_frozen:
             return False, "not_sent:frozen"
         if not self.input_monitor.is_healthy:
             return False, "not_sent:input_monitor_unhealthy"
-        if not self.input_monitor.is_user_idle():
+        if allow_parallel_user_mouse:
+            if self._is_user_pressing_inside_window(target_hwnd):
+                return False, "not_sent:user_active_same_target"
+        elif not self.input_monitor.is_user_idle():
             return False, "not_sent:user_active_yield"
         if require_auth and not self.is_authorized_for(target_hwnd, kind=auth_kind):
             return False, "not_sent:desktop_input_unauthorized"
@@ -502,6 +531,7 @@ class UnifiedInputSubmitter:
         auth_fg_hwnd: Optional[int],
         auth_focus_hwnd: Optional[int],
         require_visible: bool,
+        allow_parallel_user_mouse: bool = False,
     ) -> Callable[[], Tuple[bool, str]]:
         def _chk() -> Tuple[bool, str]:
             try:
@@ -517,6 +547,7 @@ class UnifiedInputSubmitter:
                     auth_fg_hwnd=auth_fg_hwnd,
                     auth_focus_hwnd=auth_focus_hwnd,
                     require_visible=require_visible,
+                    allow_parallel_user_mouse=allow_parallel_user_mouse,
                 )
             except Cancelled:
                 return False, "not_sent:cancelled_before_send"
@@ -532,10 +563,13 @@ class UnifiedInputSubmitter:
         auth_rect: Tuple[int, int, int, int],
         auth_dpi: int,
         point_px: Tuple[int, int],
+        button: str = "left",
+        clicks: int = 1,
         auth_fg_hwnd: Optional[int] = None,
         auth_focus_hwnd: Optional[int] = None,
         client_size: Optional[Tuple[int, int]] = None,
         require_visible: bool = True,
+        allow_parallel_user_mouse: bool = False,
     ) -> Tuple[bool, str]:
         """
         Independent target-directed click.
@@ -562,6 +596,7 @@ class UnifiedInputSubmitter:
                     auth_fg_hwnd=auth_fg_hwnd,
                     auth_focus_hwnd=auth_focus_hwnd,
                     require_visible=require_visible,
+                    allow_parallel_user_mouse=allow_parallel_user_mouse,
                 )
             except Cancelled:
                 self.rejected_log.append({"op": "independent_click", "reason": "not_sent:cancelled_before_send", "ts_ms": _now_ms()})
@@ -582,20 +617,30 @@ class UnifiedInputSubmitter:
             auth_fg_hwnd=auth_fg_hwnd,
             auth_focus_hwnd=auth_focus_hwnd,
             require_visible=require_visible,
+            allow_parallel_user_mouse=allow_parallel_user_mouse,
         )
 
         send_t0 = _now_ms()
+        css_x, css_y = float(point_px[0]), float(point_px[1])
         if cdp is not None:
-            ok_id, st, _ = cdp.verify_identity()
-            vw, vh = st.get("viewport", (0, 0)) if ok_id else (0, 0)
-            cw = (client_size[0] if client_size else (auth_rect[2] - auth_rect[0])) or 1
-            ch = (client_size[1] if client_size else (auth_rect[3] - auth_rect[1])) or 1
-            css_x = (point_px[0] * vw / cw) if vw > 0 else float(point_px[0])
-            css_y = (point_px[1] * vh / ch) if vh > 0 else float(point_px[1])
-            receipt = cdp.dispatch_click(target_hwnd, css_x, css_y, pre_check=pre_fn)
+            ok_id, st, err_id = cdp.verify_identity()
+            if not ok_id:
+                receipt = DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (int(css_x), int(css_y)), 0, err_id)
+            else:
+                ok_map, (css_x, css_y), err_map = cdp.screen_to_css((sx, sy), auth_rect, state=st)
+                if not ok_map:
+                    receipt = DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (int(round(css_x)), int(round(css_y))), 0, err_map)
+                else:
+                    try:
+                        receipt = cdp.dispatch_click(target_hwnd, css_x, css_y, button=button, clicks=clicks, pre_check=pre_fn)
+                    except TypeError:
+                        receipt = cdp.dispatch_click(target_hwnd, css_x, css_y, pre_check=pre_fn)
         else:
             resolved = self.direct_mouse_driver.resolve_child_target(target_hwnd, target_pid, (sx, sy))
-            receipt = self.direct_mouse_driver.post_click_sequence(resolved, pre_check=pre_fn)
+            if button == "left" and clicks == 1:
+                receipt = self.direct_mouse_driver.post_click_sequence(resolved, pre_check=pre_fn)
+            else:
+                receipt = self.direct_mouse_driver.post_click_sequence(resolved, button=button, clicks=clicks, pre_check=pre_fn)
         send_t1 = _now_ms()
 
         with self._submit_lock:
@@ -605,12 +650,14 @@ class UnifiedInputSubmitter:
             if receipt.partial:
                 self.partial_receipt_frozen = True
                 if receipt.delivery == "post_message" and receipt.child_hwnd:
-                    self._held_post_mouse.append((receipt.child_hwnd, receipt.local_xy))
+                    self._held_post_mouse.append((receipt.child_hwnd, receipt.local_xy, button))
                 elif receipt.delivery == "isolated_cdp" and cdp is not None:
-                    self._held_cdp_mouse.append((cdp, css_x, css_y))
+                    self._held_cdp_mouse.append((cdp, css_x, css_y, button))
 
         self.send_log.append({
             "op": "independent_click",
+            "button": button,
+            "clicks": clicks,
             "delivery": receipt.delivery,
             "system_mouse_sent": False,
             "posted": receipt.posted,
@@ -646,6 +693,7 @@ class UnifiedInputSubmitter:
         auth_focus_hwnd: Optional[int] = None,
         client_size: Optional[Tuple[int, int]] = None,
         require_visible: bool = True,
+        allow_parallel_user_mouse: bool = False,
     ) -> Tuple[bool, str]:
         """
         Independent target-directed wheel scroll.
@@ -672,6 +720,7 @@ class UnifiedInputSubmitter:
                     auth_fg_hwnd=auth_fg_hwnd,
                     auth_focus_hwnd=auth_focus_hwnd,
                     require_visible=require_visible,
+                    allow_parallel_user_mouse=allow_parallel_user_mouse,
                 )
             except Cancelled:
                 self.rejected_log.append({"op": "independent_wheel", "reason": "not_sent:cancelled_before_send", "ts_ms": _now_ms()})
@@ -682,19 +731,40 @@ class UnifiedInputSubmitter:
             cdp = self._cdp_sessions.get(int(target_hwnd))
             self.in_flight_send = True
 
+        pre_fn = self._safe_precheck_fn(
+            token=token,
+            target_hwnd=target_hwnd,
+            target_pid=target_pid,
+            auth_rect=auth_rect,
+            auth_dpi=auth_dpi,
+            point_px=point_px,
+            auth_fg_hwnd=auth_fg_hwnd,
+            auth_focus_hwnd=auth_focus_hwnd,
+            require_visible=require_visible,
+            allow_parallel_user_mouse=allow_parallel_user_mouse,
+        )
+
         send_t0 = _now_ms()
         if cdp is not None:
-            ok_id, st, _ = cdp.verify_identity()
-            vw, vh = st.get("viewport", (0, 0)) if ok_id else (0, 0)
-            cw = (client_size[0] if client_size else (auth_rect[2] - auth_rect[0])) or 1
-            ch = (client_size[1] if client_size else (auth_rect[3] - auth_rect[1])) or 1
-            css_x = (point_px[0] * vw / cw) if vw > 0 else float(point_px[0])
-            css_y = (point_px[1] * vh / ch) if vh > 0 else float(point_px[1])
-            # Win32 delta > 0 means scroll UP; CDP deltaY > 0 means scroll DOWN.
-            receipt = cdp.dispatch_wheel(target_hwnd, css_x, css_y, -float(delta))
+            ok_id, st, err_id = cdp.verify_identity()
+            if not ok_id:
+                receipt = DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (int(point_px[0]), int(point_px[1])), 0, err_id)
+            else:
+                ok_map, (css_x, css_y), err_map = cdp.screen_to_css((sx, sy), auth_rect, state=st)
+                if not ok_map:
+                    receipt = DeliveryReceipt("isolated_cdp", False, False, False, False, target_hwnd, 0, "CDP", (int(round(css_x)), int(round(css_y))), 0, err_map)
+                else:
+                    # Win32 delta > 0 means scroll UP; CDP deltaY > 0 means scroll DOWN.
+                    try:
+                        receipt = cdp.dispatch_wheel(target_hwnd, css_x, css_y, -float(delta), pre_check=pre_fn)
+                    except TypeError:
+                        receipt = cdp.dispatch_wheel(target_hwnd, css_x, css_y, -float(delta))
         else:
             resolved = self.direct_mouse_driver.resolve_child_target(target_hwnd, target_pid, (sx, sy))
-            receipt = self.direct_mouse_driver.post_wheel(resolved, delta)
+            try:
+                receipt = self.direct_mouse_driver.post_wheel(resolved, delta, pre_check=pre_fn)
+            except TypeError:
+                receipt = self.direct_mouse_driver.post_wheel(resolved, delta)
         send_t1 = _now_ms()
 
         with self._submit_lock:
@@ -754,6 +824,35 @@ class UnifiedInputSubmitter:
             inputs=evts,
             op_name=f"key:{key_name}",
             track_held_vks=held,
+        )
+
+    def submit_hotkey(
+        self,
+        *,
+        token: threading.Event,
+        target_hwnd: int,
+        target_pid: int,
+        vks: List[int],
+        combo_label: str = "",
+    ) -> Tuple[bool, str]:
+        """Foreground-verified keyboard-only hotkey submission (strictly rejects background & mouse)."""
+        if not vks:
+            return False, "not_sent:empty_hotkey"
+        ext_set = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
+        evts: List[_INPUT] = []
+        for vk in vks:
+            ext = 1 if vk in ext_set else 0
+            evts.append(self._key_input(vk, 0, ext))
+        for vk in reversed(vks):
+            ext = 1 if vk in ext_set else 0
+            evts.append(self._key_input(vk, 0, ext | 2))
+        return self._submit_atomic(
+            token=token,
+            target_hwnd=target_hwnd,
+            target_pid=target_pid,
+            inputs=evts,
+            op_name=f"hotkey:{combo_label or '+'.join(map(str, vks))}",
+            track_held_vks=tuple(vks),
         )
 
     def submit_text_chunked(

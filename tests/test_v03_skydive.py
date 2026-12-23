@@ -37,16 +37,17 @@ from live_pilot.task_controller import (
 
 class ArchitectureInvariantsTests(unittest.TestCase):
     def test_app_never_wires_legacy_window_actions_or_raw_sendinput(self):
-        src = Path("E:/live-pilot/live_pilot/assistant_app.py").read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        forbidden = {"WindowActions", "SendInput", "SetCursorPos", "SetForegroundWindow"}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                self.assertNotIn(node.id, forbidden)
-            elif isinstance(node, ast.Attribute):
-                self.assertNotIn(node.attr, forbidden)
-            elif isinstance(node, ast.alias):
-                self.assertNotIn(node.name, forbidden)
+        forbidden = {"WindowActions", "SendInput", "SetCursorPos", "SetForegroundWindow", "mouse_event", "keybd_event"}
+        for fn in ("assistant_app.py", "skydive_overlay_app.py", "screen_agent.py"):
+            src = (Path("E:/live-pilot/live_pilot") / fn).read_text(encoding="utf-8")
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    self.assertNotIn(node.id, forbidden, f"{fn}:{node.id}")
+                elif isinstance(node, ast.Attribute):
+                    self.assertNotIn(node.attr, forbidden, f"{fn}:{node.attr}")
+                elif isinstance(node, ast.alias):
+                    self.assertNotIn(node.name, forbidden, f"{fn}:{node.name}")
 
     def test_only_unified_driver_calls_sendinput_in_v03_modules(self):
         v03_files = [
@@ -56,6 +57,8 @@ class ArchitectureInvariantsTests(unittest.TestCase):
             "task_controller.py",
             "independent_input.py",
             "assistant_app.py",
+            "skydive_overlay_app.py",
+            "screen_agent.py",
             "doc_actions.py",
             "explorer_uia.py",
         ]

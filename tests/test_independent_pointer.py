@@ -139,7 +139,15 @@ class StaticNoSystemMouseTests(unittest.TestCase):
             "_mouse_button_input",
             "_MOUSEINPUT",
         }
-        for rel in ("assistant_app.py", "task_controller.py", "independent_input.py", "pilot_pointer.py", "explorer_uia.py"):
+        for rel in (
+            "assistant_app.py",
+            "skydive_overlay_app.py",
+            "screen_agent.py",
+            "task_controller.py",
+            "independent_input.py",
+            "pilot_pointer.py",
+            "explorer_uia.py",
+        ):
             src = (base / rel).read_text(encoding="utf-8")
             tree = ast.parse(src)
             for node in ast.walk(tree):
@@ -150,12 +158,13 @@ class StaticNoSystemMouseTests(unittest.TestCase):
                 elif isinstance(node, ast.alias):
                     self.assertNotIn(node.name, forbidden_tokens, f"{rel}:{node.name}")
 
-        # independent_input.py must NEVER touch SendInput, SetForegroundWindow, or keybd_event
-        ind_tree = ast.parse((base / "independent_input.py").read_text(encoding="utf-8"))
-        for node in ast.walk(ind_tree):
-            if isinstance(node, (ast.Name, ast.Attribute)):
-                name = node.id if isinstance(node, ast.Name) else node.attr
-                self.assertNotIn(name, {"SendInput", "SetForegroundWindow", "keybd_event", "MagShowSystemCursor"})
+        # independent_input.py, skydive_overlay_app.py, and screen_agent.py must NEVER touch SendInput, SetForegroundWindow, or keybd_event
+        for rel in ("independent_input.py", "skydive_overlay_app.py", "screen_agent.py"):
+            mod_tree = ast.parse((base / rel).read_text(encoding="utf-8"))
+            for node in ast.walk(mod_tree):
+                if isinstance(node, (ast.Name, ast.Attribute)):
+                    name = node.id if isinstance(node, ast.Name) else node.attr
+                    self.assertNotIn(name, {"SendInput", "SetForegroundWindow", "keybd_event", "MagShowSystemCursor", "WindowActions"}, f"{rel}:{name}")
 
         # Win32RawInputDriver structurally rejects INPUT_MOUSE (type == 0)
         drv = Win32RawInputDriver()
@@ -163,8 +172,9 @@ class StaticNoSystemMouseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "forbidden_system_mouse_sendinput"):
             drv.send_inputs([bad_ev])
 
-        # Launcher only invokes assistant_app.main
+        # Launcher defaults to skydive_overlay_app.main and keeps --classic -> assistant_app.main; both paths are verified above.
         launcher = Path("E:/live-pilot/LivePilot.pyw").read_text(encoding="utf-8")
+        self.assertIn("from live_pilot.skydive_overlay_app import main", launcher)
         self.assertIn("from live_pilot.assistant_app import main", launcher)
 
 
@@ -253,6 +263,17 @@ class SubmitterAndControllerRegressionTests(unittest.TestCase):
             self.assertIn("child_identity_mismatch", reason_u)
             # Release held inputs emits ZERO SendInput
             sub.release_pilot_held_inputs()
+            self.assertEqual(len(drv.calls), 0)
+
+            # Parallel physical mouse movement allowed when allow_parallel_user_mouse=True
+            direct.resolve_ok = True
+            mon.inject_test_event(kind="mouse", category="move", pt_xy=(777, 555), ts_ms=time.perf_counter() * 1000.0)
+            ok_par, reason_par = sub.submit_click(
+                token=tok, target_hwnd=100, target_pid=42, screen_xy=(250, 260),
+                auth_rect=drv.rect, auth_dpi=144, point_px=(150, 160), auth_fg_hwnd=888,
+                allow_parallel_user_mouse=True,
+            )
+            self.assertTrue(ok_par, reason_par)
             self.assertEqual(len(drv.calls), 0)
         finally:
             mon.stop()
@@ -358,7 +379,7 @@ class InvisibleMessageOnlyWin32ControlTests(unittest.TestCase):
         user32.DefWindowProcW.restype = ctypes.c_ssize_t
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
-            if msg in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL):
+            if msg in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0203, 0x0204, 0x0205, WM_MOUSEWHEEL):
                 lx = lparam & 0xFFFF
                 ly = (lparam >> 16) & 0xFFFF
                 delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value if msg == WM_MOUSEWHEEL else 0
@@ -408,11 +429,15 @@ class InvisibleMessageOnlyWin32ControlTests(unittest.TestCase):
             self.assertFalse(r_click.verified)  # Driver never fakes verification!
             r_wheel = driver.post_wheel(resolved, -360)
             self.assertTrue(r_wheel.ok)
+            r_dbl = driver.post_click_sequence(resolved, button="left", clicks=2)
+            self.assertTrue(r_dbl.ok)
+            r_right = driver.post_click_sequence(resolved, button="right", clicks=1)
+            self.assertTrue(r_right.ok)
 
             # Pump ONLY our own thread queue (no focus steal, no visibility, no OS cursor injection)
             msg = ctypes.wintypes.MSG()
             deadline = time.monotonic() + 0.5
-            while len(received) < 4 and time.monotonic() < deadline:
+            while len(received) < 12 and time.monotonic() < deadline:
                 if user32.PeekMessageW(ctypes.byref(msg), ctypes.wintypes.HWND(hwnd), 0, 0, 1):
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
@@ -429,6 +454,14 @@ class InvisibleMessageOnlyWin32ControlTests(unittest.TestCase):
                     (WM_LBUTTONDOWN, 42, 33, 0),
                     (WM_LBUTTONUP, 42, 33, 0),
                     (WM_MOUSEWHEEL, 242, 233, -360),
+                    (WM_MOUSEMOVE, 42, 33, 0),
+                    (WM_LBUTTONDOWN, 42, 33, 0),
+                    (WM_LBUTTONUP, 42, 33, 0),
+                    (0x0203, 42, 33, 0),
+                    (WM_LBUTTONUP, 42, 33, 0),
+                    (WM_MOUSEMOVE, 42, 33, 0),
+                    (0x0204, 42, 33, 0),
+                    (0x0205, 42, 33, 0),
                 ],
             )
         finally:
