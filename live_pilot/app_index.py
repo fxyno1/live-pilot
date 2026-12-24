@@ -45,6 +45,16 @@ _BLOCKED_EXE_STEMS = re.compile(
 )
 _SKIP_LABEL_RE = re.compile(r"卸载|uninstall|unins\d|shutdown|关机|移除|readme|帮助|help|manual|release notes|license", re.I)
 _EDITION_SUFFIX_RE = re.compile(r"\s+v?\d{1,4}(?:\.\d+)*(?:\s+\((?:x64|x86|64-bit|32-bit)\))?$", re.I)
+_LEADING_CMD_RE = re.compile(
+    r"^(?:请|帮我|给我|帮忙|麻烦|现在|马上|立刻|先|再|然后|把|将|一下|\s)*"
+    r"(?:打开|启动|开启|运行|关闭|关掉|退出|关一下|切到|切换到|切换|调出|显示|恢复|还原|置前|最小化|查找|搜索|查一下|看看|点一下|点击|双击|右键)?\s*"
+    r"(?:一下\s*)?(?:(?:桌面上?|开始菜单里?|电脑上的?|电脑里的?|我刚装的?|刚才那个|那个|这个)(?:的)?\s*)*"
+)
+_PHONETIC_STOPWORDS = frozenset({
+    "and", "for", "the", "with", "from", "into", "that", "this", "your",
+    "app", "apps", "pro", "all", "new", "one", "set", "get", "run", "use",
+    "web", "win", "x64", "x86", "bit", "user", "tool", "tools", "file",
+})
 
 
 def norm_key(name: str) -> str:
@@ -54,8 +64,8 @@ def norm_key(name: str) -> str:
 
 def strip_app_wrapper(query: str) -> str:
     s = (query or "").strip().strip('「」『』《》"\'“”‘’。！!，,？? ')
-    s = re.sub(r"^(?:一下\s*)?(?:(?:桌面上?|开始菜单里?|电脑上的?|电脑里的?|我刚装的?)(?:的)?\s*)?", "", s)
-    s = re.sub(r"(?:的)?(?:快捷方式|图标|应用程序|应用|软件|窗口|程序)$", "", s).strip()
+    s = _LEADING_CMD_RE.sub("", s)
+    s = re.sub(r"(?:的)?(?:快捷方式|图标|应用程序|应用|软件|窗口|程序|一下)$", "", s).strip()
     s = re.sub(r"\.exe$", "", s, flags=re.I)
     return s.strip()
 
@@ -127,7 +137,7 @@ def _similarity_score(query: str, target: str) -> Tuple[float, str]:
         best = (0.0, "")
         for cand in cands:
             ck = norm_key(cand)
-            if not ck:
+            if not ck or ck in _PHONETIC_STOPWORDS:
                 continue
             dist = jellyfish.damerau_levenshtein_distance(qk, ck)
             max_len = max(len(qk), len(ck))
@@ -157,6 +167,7 @@ class InstalledAppEntry:
     launch_target: str = ""  # "shell:AppsFolder\\..." | "*.lnk" | "*.exe"
     args_hash: int = 0
     mtime: float = 0.0
+    alt_names: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +178,8 @@ class AppCandidate:
     exe_name: str = ""
     exe_path: str = ""
     launch_target: str = ""
+    alt_launch_targets: Tuple[str, ...] = ()
+    alt_names: Tuple[str, ...] = ()
     installed: bool = True
     running: bool = False
     hwnds: Tuple[int, ...] = ()
@@ -176,19 +189,24 @@ class AppCandidate:
     match_reason: str = ""
 
     def to_compact_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "name": self.name,
             "source": self.source,
             "app_id": self.app_id,
             "exe": self.exe_name,
             "installed": self.installed,
             "running": self.running,
-            "hwnds": list(self.hwnds[:3]),
-            "titles": [t[:48] for t in self.window_titles[:2]],
+            "hwnds": list(self.hwnds[:5]),
+            "titles": [t[:48] for t in self.window_titles[:3]],
             "minimized": self.minimized,
             "score": round(self.match_score, 3),
             "reason": self.match_reason,
         }
+        if not self.running and self.launch_target:
+            d["launch_target"] = self.launch_target
+            if self.alt_launch_targets:
+                d["alt_targets"] = list(self.alt_launch_targets[:3])
+        return d
 
 
 def _scan_windows_catalog() -> List[InstalledAppEntry]:
@@ -236,6 +254,15 @@ if ($null -ne $ws) {
                 if ($exe -notmatch '^[a-zA-Z]:\\.*\.exe$') { continue }
                 $stem = [IO.Path]::GetFileNameWithoutExtension($exe)
                 $mt = [double]([DateTimeOffset]$ln.LastWriteTimeUtc).ToUnixTimeSeconds()
+                $alts = @()
+                if ($sc.Description) { $alts += [string]$sc.Description }
+                try {
+                    if (Test-Path -LiteralPath $exe) {
+                        $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+                        if ($vi.FileDescription) { $alts += [string]$vi.FileDescription }
+                        if ($vi.ProductName) { $alts += [string]$vi.ProductName }
+                    }
+                } catch {}
                 [void]$items.Add([pscustomobject]@{
                     Name = [string]$ln.BaseName
                     AppID = [string]$ln.FullName
@@ -245,6 +272,7 @@ if ($null -ne $ws) {
                     Launch = [string]$ln.FullName
                     ArgsHash = [int]([string]$sc.Arguments).GetHashCode()
                     Mtime = $mt
+                    AltNames = $alts
                 })
             } catch {}
         }
@@ -336,6 +364,13 @@ ConvertTo-Json -Compress -Depth 3 -InputObject $items
         if sig in seen:
             continue
         seen.add(sig)
+        raw_alts = row.get("AltNames") or []
+        alts_clean: List[str] = []
+        if isinstance(raw_alts, list):
+            for a in raw_alts:
+                s = str(a or "").strip()
+                if s and 2 <= len(s) <= 48 and norm_key(s) != norm_key(name) and s not in alts_clean:
+                    alts_clean.append(s)
         entries.append(
             InstalledAppEntry(
                 name=name,
@@ -346,6 +381,7 @@ ConvertTo-Json -Compress -Depth 3 -InputObject $items
                 launch_target=launch,
                 args_hash=int(row.get("ArgsHash") or 0),
                 mtime=float(row.get("Mtime") or 0.0),
+                alt_names=tuple(alts_clean[:4]),
             )
         )
     return entries
@@ -379,7 +415,25 @@ class AppIndex:
             data = json.loads(self._cache_path.read_text(encoding="utf-8"))
             rows = data.get("entries") or []
             if isinstance(rows, list) and rows:
-                self._entries = [InstalledAppEntry(**r) for r in rows if isinstance(r, dict)]
+                loaded: List[InstalledAppEntry] = []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    alts = r.get("alt_names") or ()
+                    loaded.append(
+                        InstalledAppEntry(
+                            name=str(r.get("name") or ""),
+                            app_id=str(r.get("app_id") or ""),
+                            source=str(r.get("source") or "start_apps"),
+                            exe_name=str(r.get("exe_name") or ""),
+                            exe_path=str(r.get("exe_path") or ""),
+                            launch_target=str(r.get("launch_target") or ""),
+                            args_hash=int(r.get("args_hash") or 0),
+                            mtime=float(r.get("mtime") or 0.0),
+                            alt_names=tuple(str(x) for x in alts) if isinstance(alts, (list, tuple)) else (),
+                        )
+                    )
+                self._entries = loaded
                 # Treat disk cache as stale enough to refresh gently in background, yet usable immediately!
                 self._last_scan_ts = float(data.get("ts") or 0.0)
         except Exception:
@@ -494,34 +548,77 @@ class AppIndex:
             if w.exe_name:
                 win_by_exe.setdefault(w.exe_name.lower(), []).append(w)
 
+        # Pre-index known exe names by normalized base product name so `start_apps` entries
+        # (which have empty exe_name) merge cleanly with their matching `.lnk` / `registry` records
+        # WITHOUT collapsing distinct products or versions (e.g. "Antigravity" vs "Antigravity IDE").
+        base_to_exe: Dict[str, Tuple[str, str]] = {}
+        exe_to_rich_base: Dict[str, str] = {}
+        for e in installed:
+            bk = norm_key(_EDITION_SUFFIX_RE.sub("", e.name))
+            if e.exe_name and bk:
+                base_to_exe.setdefault(bk, (e.exe_name.lower(), e.exe_path))
+                stem_k = norm_key(Path(e.exe_name).stem)
+                if bk != stem_k and e.args_hash == 0:
+                    exe_to_rich_base.setdefault(e.exe_name.lower(), bk)
+
         merged: Dict[str, AppCandidate] = {}
+        alt_targets_map: Dict[str, List[str]] = {}
         for e in installed:
             if source_filter and e.source != source_filter:
                 continue
+            bk = norm_key(_EDITION_SUFFIX_RE.sub("", e.name))
+            eff_exe = e.exe_name.lower() if e.exe_name else (base_to_exe.get(bk, ("", ""))[0])
+            eff_path = e.exe_path or (base_to_exe.get(bk, ("", ""))[1])
             if query:
-                s_name, r_name = _similarity_score(query, e.name)
-                s_exe, r_exe = _similarity_score(query, Path(e.exe_name).stem) if e.exe_name else (0.0, "")
-                score, reason = (s_name, r_name) if s_name >= s_exe else (s_exe, f"exe:{r_exe}")
+                best_pair = _similarity_score(query, e.name)
+                if eff_exe:
+                    s_exe, r_exe = _similarity_score(query, Path(eff_exe).stem)
+                    # Direct display-name match beats exe-only match; `.lnk` shortcuts with extra arguments
+                    # targeting a generic host exe (e.g. "Error log" -> notepad.exe) are penalized on exe-only match.
+                    exe_weight = 0.72 if e.args_hash != 0 else 0.94
+                    s_exe_adj = s_exe * exe_weight
+                    if s_exe_adj > best_pair[0]:
+                        best_pair = (s_exe_adj, f"exe:{r_exe}")
+                for an in e.alt_names:
+                    s_alt, r_alt = _similarity_score(query, an)
+                    if s_alt * 0.96 > best_pair[0]:
+                        best_pair = (s_alt * 0.96, f"alt:{r_alt}")
+                score, reason = best_pair
                 if score < 0.56:
                     continue
             else:
                 score, reason = 0.4, e.source
 
-            matched_wins = win_by_exe.get(e.exe_name.lower(), []) if e.exe_name else []
+            matched_wins = win_by_exe.get(eff_exe, []) if eff_exe else []
             if not matched_wins and wins:
-                # Match StartApp display name to running window display name
-                nk = norm_key(_EDITION_SUFFIX_RE.sub("", e.name))
-                matched_wins = [w for w in wins if nk and (norm_key(w.display_app_name) == nk)]
+                matched_wins = [w for w in wins if bk and (norm_key(w.display_app_name) == bk)]
+            # Avoid attaching e.g. Notepad windows to a MariaDB `.lnk` that passes an `.ini` arg to notepad.exe
+            if e.args_hash != 0 and eff_exe and bk != norm_key(Path(eff_exe).stem) and not any(bk in norm_key(w.title) for w in matched_wins):
+                matched_wins = []
 
-            # Deduplicate by executable or normalized base name, keeping highest score & richest launch target
-            dedup_key = e.exe_name.lower() if e.exe_name else norm_key(_EDITION_SUFFIX_RE.sub("", e.name))
+            # Product-level dedup key: preserves distinct editions/versions ("Antigravity" vs "Antigravity IDE",
+            # "Calculator" vs "Calculator (Ubuntu-20.04)"), while collapsing duplicate App Paths / Start / Desktop
+            # entries of the same product and keeping alternate launch targets.
+            if e.args_hash != 0:
+                dedup_key = f"{bk}:{e.args_hash}"
+            elif eff_exe and bk == norm_key(Path(eff_exe).stem) and eff_exe in exe_to_rich_base:
+                dedup_key = exe_to_rich_base[eff_exe]
+            else:
+                dedup_key = bk or eff_exe
+
+            if e.launch_target:
+                al = alt_targets_map.setdefault(dedup_key, [])
+                if e.launch_target not in al:
+                    al.append(e.launch_target)
+
             cand = AppCandidate(
                 name=e.name,
                 source=e.source,
                 app_id=e.app_id,
-                exe_name=e.exe_name,
-                exe_path=e.exe_path,
+                exe_name=eff_exe,
+                exe_path=eff_path,
                 launch_target=e.launch_target,
+                alt_names=e.alt_names,
                 installed=True,
                 running=bool(matched_wins),
                 hwnds=tuple(int(w.hwnd) for w in matched_wins),
@@ -531,14 +628,66 @@ class AppIndex:
                 match_reason=reason,
             )
             prev = merged.get(dedup_key)
-            if prev is None or cand.match_score > prev.match_score:
+            if prev is None:
                 merged[dedup_key] = cand
+            else:
+                # Keep the higher-scoring / richer-named representative while merging running hwnds & alt names
+                choose_new = (
+                    cand.match_score > prev.match_score
+                    or (
+                        abs(cand.match_score - prev.match_score) < 1e-6
+                        and len(cand.name) > len(prev.name)
+                    )
+                )
+                winner, loser = (cand, prev) if choose_new else (prev, cand)
+                comb_hwnds = tuple(dict.fromkeys((*winner.hwnds, *loser.hwnds)))
+                comb_titles = tuple(dict.fromkeys((*winner.window_titles, *loser.window_titles)))
+                comb_alts = tuple(dict.fromkeys((*winner.alt_names, *loser.alt_names)))
+                merged[dedup_key] = AppCandidate(
+                    name=winner.name,
+                    source=winner.source,
+                    app_id=winner.app_id,
+                    exe_name=winner.exe_name or loser.exe_name,
+                    exe_path=winner.exe_path or loser.exe_path,
+                    launch_target=winner.launch_target or loser.launch_target,
+                    alt_names=comb_alts[:4],
+                    installed=winner.installed or loser.installed,
+                    running=bool(comb_hwnds),
+                    hwnds=comb_hwnds,
+                    window_titles=comb_titles,
+                    minimized=bool(comb_hwnds) and winner.minimized and loser.minimized,
+                    match_score=max(winner.match_score, loser.match_score),
+                    match_reason=winner.match_reason,
+                )
+
+        # Attach preserved alternate launch targets (distinct from primary launch_target)
+        for dk, c in list(merged.items()):
+            extras = tuple(t for t in alt_targets_map.get(dk, []) if t != c.launch_target)
+            if extras:
+                merged[dk] = AppCandidate(
+                    name=c.name,
+                    source=c.source,
+                    app_id=c.app_id,
+                    exe_name=c.exe_name,
+                    exe_path=c.exe_path,
+                    launch_target=c.launch_target,
+                    alt_launch_targets=extras[:4],
+                    alt_names=c.alt_names,
+                    installed=c.installed,
+                    running=c.running,
+                    hwnds=c.hwnds,
+                    window_titles=c.window_titles,
+                    minimized=c.minimized,
+                    match_score=c.match_score,
+                    match_reason=c.match_reason,
+                )
 
         # Also include currently running apps that didn't match an installed entry
         if not source_filter:
+            existing_exes = {c.exe_name.lower() for c in merged.values() if c.exe_name}
             for rc in self.search_running(query, exclude_hwnds=exclude_hwnds):
-                dk = rc.exe_name.lower() if rc.exe_name else norm_key(rc.name)
-                if dk not in merged:
+                dk = norm_key(_EDITION_SUFFIX_RE.sub("", rc.name)) or rc.exe_name.lower()
+                if dk not in merged and (not rc.exe_name or rc.exe_name.lower() not in existing_exes):
                     merged[dk] = rc
 
         # Sort by match score, then running first, then name
@@ -596,24 +745,53 @@ class AppIndex:
         """Surface installed/running apps that phonetically or lexically resemble tokens in `utterance`.
         Used ONLY as read-only context hints for the LLM — NEVER silently rewrites dictation!
         """
-        tokens = re.findall(r"[A-Za-z][A-Za-z0-9+._-]{1,24}|[\u4e00-\u9fff]{2,8}", utterance or "")
-        # Also test adjacent English bigrams (e.g. 'anti gravity' -> 'Antigravity')
-        eng = re.findall(r"[A-Za-z][A-Za-z0-9]*", utterance or "")
-        for i in range(len(eng) - 1):
-            tokens.append(eng[i] + eng[i + 1])
-        stop = {"打开", "帮我", "一下", "关闭", "切换", "调出", "输入", "查找", "搜索", "点击", "双击", "右键", "滚动", "启动", "看看", "浏览器", "软件", "应用", "窗口", "那个", "刚才", "这个", "open", "the", "my", "to", "and"}
+        raw_utt = (utterance or "").strip()
+        # Never surface app phonetic hints during explicit literal dictation (e.g. "输入：age").
+        if re.match(r"^(?:请|帮我|给我)?(?:输入|打字|填入|填写)[:：]", raw_utt):
+            return []
+        tokens: List[str] = []
+        # 1. Stripped full utterance core (handles "关掉微信开发者工具" -> "微信开发者工具" cleanly!)
+        stripped = strip_app_wrapper(raw_utt)
+        if stripped and len(norm_key(stripped)) >= 2:
+            tokens.append(stripped)
+        # 2. English tokens + adjacent English bigrams (e.g. 'anti gravity' -> 'antigravity')
+        eng = re.findall(r"[A-Za-z][A-Za-z0-9+._-]{1,24}", raw_utt)
+        tokens.extend(eng)
+        eng_words = re.findall(r"[A-Za-z][A-Za-z0-9]*", raw_utt)
+        for i in range(len(eng_words) - 1):
+            tokens.append(eng_words[i] + eng_words[i + 1])
+        # 3. Chinese spans after stripping leading command verbs & trailing particles
+        for zh_span in re.findall(r"[\u4e00-\u9fff]{2,16}", raw_utt):
+            core = strip_app_wrapper(zh_span)
+            if core and len(core) >= 2:
+                tokens.append(core)
+                # Also test tail substrings when a Chinese phrase has an unrecognized verb prefix (e.g. 2-char prefix)
+                if len(core) >= 4:
+                    tokens.append(core[2:])
+            elif len(zh_span) >= 2:
+                tokens.append(zh_span)
+
+        stop = {
+            "打开", "帮我", "一下", "关闭", "关掉", "退出", "切换", "切到", "调出", "输入",
+            "查找", "搜索", "点击", "双击", "右键", "滚动", "启动", "看看", "最小化", "恢复",
+            "浏览器", "软件", "应用", "窗口", "程序", "那个", "刚才", "这个",
+            "open", "close", "switch", "the", "my", "to", "and", "app", "window",
+        }
+        seen_toks: set[str] = set()
         best: Dict[str, AppCandidate] = {}
         for tok in tokens:
-            if norm_key(tok) in stop or len(norm_key(tok)) < 2:
+            nk = norm_key(tok)
+            if not nk or nk in stop or len(nk) < 2 or nk in seen_toks:
                 continue
+            seen_toks.add(nk)
             for cand in self.search_apps(tok, limit=3, exclude_hwnds=exclude_hwnds):
                 if cand.match_score < 0.72:
                     continue
-                dk = cand.exe_name.lower() or norm_key(cand.name)
+                dk = norm_key(_EDITION_SUFFIX_RE.sub("", cand.name)) or cand.exe_name.lower()
                 prev = best.get(dk)
                 if prev is None or cand.match_score > prev.match_score:
                     best[dk] = cand
-        return sorted(best.values(), key=lambda c: -c.match_score)[:limit]
+        return sorted(best.values(), key=lambda c: (-c.match_score, 0 if c.running else 1, c.name.casefold()))[:limit]
 
     def launch_app(self, launch_target: str, token: Any = None) -> Tuple[bool, str]:
         """Safely launch an indexed `shell:AppsFolder\\...`, `.lnk`, or `.exe` target (never arbitrary commands)."""
@@ -809,3 +987,127 @@ def close_window_hwnd(hwnd: int, pid: int, token: Any = None, *, timeout_s: floa
     if not api.IsWindow(wh):
         return True, "closed"
     return False, "still_open"
+
+
+def get_process_integrity_level(pid: int) -> Optional[int]:
+    """Return Windows Token Integrity Level RID (0x2000=Medium, 0x3000=High/Elevated), or None."""
+    if not hasattr(ctypes, "windll") or not pid:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TOKEN_QUERY = 0x0008
+    TokenIntegrityLevel = 25
+    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not hproc:
+        # Access denied on a higher-integrity or protected process itself indicates elevation/UIPI!
+        err = int(kernel32.GetLastError() or 0)
+        return 0x3000 if err == 5 else None
+    htok = wintypes.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
+            err = int(kernel32.GetLastError() or 0)
+            return 0x3000 if err == 5 else None
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(htok, TokenIntegrityLevel, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(htok, TokenIntegrityLevel, buf, needed.value, ctypes.byref(needed)):
+            return None
+        # TOKEN_MANDATORY_LABEL starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
+        sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+        if not sid_ptr:
+            return None
+        advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+        advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+        advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+        cnt_p = advapi32.GetSidSubAuthorityCount(ctypes.c_void_p(sid_ptr))
+        if not cnt_p or cnt_p.contents.value == 0:
+            return None
+        rid_p = advapi32.GetSidSubAuthority(ctypes.c_void_p(sid_ptr), int(cnt_p.contents.value) - 1)
+        return int(rid_p.contents.value) if rid_p else None
+    except Exception:
+        return None
+    finally:
+        if htok.value:
+            kernel32.CloseHandle(htok)
+        kernel32.CloseHandle(hproc)
+
+
+def is_window_elevated(hwnd: int, pid: int = 0) -> bool:
+    """True when target window runs at higher Windows integrity level than current Live Pilot process (UIPI)."""
+    if not hasattr(ctypes, "windll"):
+        return False
+    target_pid = int(pid or 0)
+    if not target_pid and hwnd:
+        dp = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(dp))
+        target_pid = int(dp.value)
+    if not target_pid or target_pid == os.getpid():
+        return False
+    cur_lvl = get_process_integrity_level(os.getpid())
+    tgt_lvl = get_process_integrity_level(target_pid)
+    if cur_lvl is None or tgt_lvl is None:
+        return False
+    return tgt_lvl > cur_lvl
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def get_ms_since_last_user_input() -> Optional[float]:
+    """Return milliseconds since the last physical keyboard/mouse input via GetLastInputInfo."""
+    if not hasattr(ctypes, "windll"):
+        return None
+    try:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        now_tick = int(ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF)
+        delta = (now_tick - int(lii.dwTime)) & 0xFFFFFFFF
+        return float(delta)
+    except Exception:
+        return None
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def get_foreground_focus_info() -> Dict[str, int]:
+    """Inspect current foreground window & focused child control via GetGUIThreadInfo (read-only)."""
+    if not hasattr(ctypes, "windll"):
+        return {"fg_hwnd": 0, "fg_pid": 0, "focus_hwnd": 0, "caret_hwnd": 0}
+    try:
+        u = ctypes.windll.user32
+        fg = int(u.GetForegroundWindow() or 0)
+        if not fg:
+            return {"fg_hwnd": 0, "fg_pid": 0, "focus_hwnd": 0, "caret_hwnd": 0}
+        pid = wintypes.DWORD(0)
+        tid = int(u.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(pid)) or 0)
+        gti = _GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if tid and u.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+            return {
+                "fg_hwnd": fg,
+                "fg_pid": int(pid.value),
+                "focus_hwnd": int(gti.hwndFocus or 0),
+                "caret_hwnd": int(gti.hwndCaret or 0),
+            }
+        return {"fg_hwnd": fg, "fg_pid": int(pid.value), "focus_hwnd": 0, "caret_hwnd": 0}
+    except Exception:
+        return {"fg_hwnd": 0, "fg_pid": 0, "focus_hwnd": 0, "caret_hwnd": 0}

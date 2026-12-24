@@ -98,7 +98,9 @@ class _KEYBDINPUT(ctypes.Structure):
 
 
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", _KEYBDINPUT)]
+    # Pad union to Win64 MOUSEINPUT size (32 bytes) so sizeof(_INPUT) == 40 (0x28),
+    # which Windows SendInput strictly requires even for keyboard-only INPUT_KEYBOARD (type=1).
+    _fields_ = [("ki", _KEYBDINPUT), ("_pad", ctypes.c_ubyte * 32)]
 
 
 class _INPUT(ctypes.Structure):

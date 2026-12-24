@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import math
 import queue
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from .app_handoff import WindowInfo
 from .app_index import AppIndex
 from .asr_engine import LocalASREngine
 from .assistant_local import Cancelled, Gate, LocalModel, Speech, check, instruction
+from .cloud_brain import BrainSettings, create_brain_client, load_settings
 from .explorer_uia import ExplorerUiaWorker
 from .grounding import LocalFastGrounder
 from .independent_input import DirectWindowMessageDriver, IsolatedBrowserCdpBackend
@@ -52,8 +54,10 @@ from .screen_agent import (
     get_primary_screen_size,
     parse_screen_command,
 )
+from .settings_dialog import SettingsDialog
 from .task_controller import UnifiedInputSubmitter
-from .tool_registry import ToolRegistry, build_default_tool_registry
+from .tool_registry import CORE_TOOL_NAMES, ToolRegistry, build_default_tool_registry
+from .visual_mouse import SkydiveVisualMouseDriver
 
 TRANSPARENT_KEY = "#010203"
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -117,6 +121,7 @@ class SkydiveOverlayApp:
         use_agent_brain: Optional[bool] = None,
         asr_backend: str = "auto",
         brain_model: str = DEFAULT_BRAIN_MODEL,
+        visual_mouse: Optional[bool] = None,
     ) -> None:
         self.root = root
         self.screen_w, self.screen_h = get_primary_screen_size()
@@ -131,11 +136,17 @@ class SkydiveOverlayApp:
         self.uia = uia if uia is not None else ExplorerUiaWorker()
         self.app_index = AppIndex()
         self.asr_backend = asr_backend
-        self.brain_model = brain_model
-        # Default to true model-driven Tool-Calling AgentBrain unless a caller injected a legacy mock model
+        self.settings: BrainSettings = load_settings()
+        if brain_model != DEFAULT_BRAIN_MODEL:
+            self.settings.provider = "ollama"
+            self.settings.ollama_model = brain_model
+        self.brain_model = self.settings.active_model
+        # Default to true model-driven Tool-Calling AgentBrain + Skydive-style visual mouse
+        # unless a caller injected a legacy mock model for isolated tests.
         self.use_agent_brain = (model is None) if use_agent_brain is None else bool(use_agent_brain)
-        self.brain_client: Optional[OllamaBrainClient] = (
-            OllamaBrainClient(model=brain_model) if self.use_agent_brain else None
+        self.use_visual_mouse = (model is None) if visual_mouse is None else bool(visual_mouse)
+        self.brain_client: Optional[Any] = (
+            create_brain_client(self.settings) if self.use_agent_brain else None
         )
         self.tool_registry: Optional[ToolRegistry] = None
         self.brain: Optional[AgentBrain] = None
@@ -181,13 +192,15 @@ class SkydiveOverlayApp:
         self._task_done_events: Dict[int, threading.Event] = {}
         self._user_activity_count = 0
 
-        # Animated overlay state (MiniSkydive-style smooth virtual AI cursor + ink + captions)
+        # Animated overlay state (Skydive-style black rounded arrow w/ white outline + minimal bubble)
         self._cursor_ids: List[int] = []
         self._cursor_pos = (self.screen_w * 0.5, self.screen_h * 0.5)
         self._cursor_target = self._cursor_pos
-        self._cursor_color = "#38BDF8"
-        self._cursor_label = "Pilot"
+        self._cursor_angle = 0.0
+        self._cursor_color = "#111111"
+        self._cursor_label = ""
         self._cursor_expiry = 0.0
+        self._click_ring_expiry = 0.0
         self._box_items: List[Tuple[List[int], float]] = []
         self._caption_ids: List[int] = []
         self._caption_expiry = 0.0
@@ -218,6 +231,16 @@ class SkydiveOverlayApp:
             is_user_idle=lambda: self.input_monitor.is_user_idle(),
         )
         if self.use_agent_brain and self.brain_client is not None:
+            self.visual_mouse_driver: Optional[SkydiveVisualMouseDriver] = (
+                SkydiveVisualMouseDriver(
+                    gate=self.gate,
+                    input_monitor=self.input_monitor,
+                    on_point=self._cb_point,
+                    restore_anchor=self.settings.restore_anchor,
+                )
+                if self.use_visual_mouse
+                else None
+            )
             self.tool_registry = build_default_tool_registry(
                 app_index=self.app_index,
                 screen_agent=self.agent,
@@ -227,6 +250,7 @@ class SkydiveOverlayApp:
                 exclude_hwnds_getter=self._get_self_hwnds,
                 on_status=lambda lbl: self._cb_caption(lbl, "thinking"),
                 on_draft_preview=lambda draft, reason: self._cb_caption(f"{reason}\n{draft[:120]}", "waiting"),
+                visual_mouse=self.visual_mouse_driver,
             )
             self.brain = AgentBrain(
                 registry=self.tool_registry,
@@ -234,8 +258,11 @@ class SkydiveOverlayApp:
                 llm_client=self.brain_client,
                 get_active_target=lambda: getattr(self.agent, "active_target", None),
                 get_exclude_hwnds=self._get_self_hwnds,
+                capture_fn=self.agent.capture_fn,
                 on_status=lambda lbl: self._cb_caption(lbl, "thinking"),
+                on_warning=lambda msg: self._cb_caption(msg, "waiting"),
                 on_trace=self._on_brain_trace,
+                tool_subset=CORE_TOOL_NAMES,
             )
 
         if start_esc_listener:
@@ -309,10 +336,10 @@ class SkydiveOverlayApp:
         ).pack(side="right", padx=(sp(3), sp(10)), pady=sp(8))
 
         tk.Button(
-            bar, text="经典", command=self._open_classic,
+            bar, text="⚙", command=self._open_settings,
             bg="#1E293B", fg="#CBD5E1", activebackground="#334155",
-            relief="flat", font=(FONT, 8), padx=sp(7), cursor="hand2",
-        ).pack(side="right", padx=sp(2), pady=sp(8))
+            relief="flat", font=("Segoe UI", 10), padx=sp(8), cursor="hand2",
+        ).pack(side="right", padx=sp(3), pady=sp(8))
 
         self.mic_btn = tk.Button(
             bar, text="🎙 开麦", command=self._toggle_mic,
@@ -429,34 +456,57 @@ class SkydiveOverlayApp:
     def _draw_cursor_step(self) -> None:
         if self._cursor_expiry <= 0:
             return
+        now = time.monotonic()
         cx, cy = self._cursor_pos
         tx, ty = self._cursor_target
-        nx = cx + (tx - cx) * 0.48
-        ny = cy + (ty - cy) * 0.48
+        dx, dy = tx - cx, ty - cy
+        nx = cx + dx * 0.52
+        ny = cy + dy * 0.52
         if abs(tx - nx) < 1.5 and abs(ty - ny) < 1.5:
             nx, ny = tx, ty
+        # Subtle pointer rotation mirroring Skydive's pointerAngle during motion
+        move_dist = math.hypot(dx, dy)
+        target_angle = max(-0.42, min(0.42, dx * 0.0045)) if move_dist > 3.0 else 0.0
+        self._cursor_angle += (target_angle - self._cursor_angle) * 0.35
         self._cursor_pos = (nx, ny)
         self.cursor_trail.append((round(nx, 1), round(ny, 1), self._cursor_label))
         if len(self.cursor_trail) > 200:
             del self.cursor_trail[:-200]
-        ix, iy = int(round(nx)), int(round(ny))
+        ix, iy = float(nx), float(ny)
         for cid in self._cursor_ids:
             self.canvas.delete(cid)
-        col = self._cursor_color
-        ids = [
-            self.canvas.create_oval(ix - 14, iy - 14, ix + 14, iy + 14, outline=col, width=2),
-            self.canvas.create_polygon(
-                ix, iy, ix, iy + 24, ix + 7, iy + 18, ix + 13, iy + 29,
-                ix + 17, iy + 27, ix + 11, iy + 16, ix + 20, iy + 16,
-                fill=col, outline="#FFFFFF", width=2,
-            ),
+        # Skydive-style rounded solid black arrow with crisp white outline (visible on both light & dark UIs)
+        base_pts = [
+            (0.0, 0.0),
+            (2.0, 14.0),
+            (4.8, 22.0),
+            (9.5, 16.8),
+            (17.2, 16.8),
+            (21.0, 13.5),
+            (11.5, 6.2),
         ]
-        lbl = f"Pilot · {self._cursor_label}" if self._cursor_label else "Pilot"
-        tid = self.canvas.create_text(ix + 24, iy + 18, text=lbl[:22], fill="#FFFFFF", font=(FONT, 9, "bold"), anchor="nw")
-        bb = self.canvas.bbox(tid) or (ix + 24, iy + 18, ix + 90, iy + 36)
-        rid = self.canvas.create_rectangle(bb[0] - 7, bb[1] - 3, bb[2] + 7, bb[3] + 3, fill=col, outline="#FFFFFF", width=1)
-        self.canvas.tag_lower(rid, tid)
-        ids.extend([rid, tid])
+        ca = math.cos(self._cursor_angle)
+        sa = math.sin(self._cursor_angle)
+        scale = max(1.0, min(1.5, self.dpi_scale * 0.88))
+        pts: List[float] = []
+        for px, py in base_pts:
+            sx, sy = px * scale, py * scale
+            pts.extend([ix + sx * ca - sy * sa, iy + sx * sa + sy * ca])
+        ids: List[int] = []
+        if now < self._click_ring_expiry:
+            prog = 1.0 - max(0.0, (self._click_ring_expiry - now) / 0.28)
+            r = 8.0 + 14.0 * prog
+            ids.append(self.canvas.create_oval(ix - r, iy - r, ix + r, iy + r, outline="#FFFFFF", width=2))
+        ids.append(
+            self.canvas.create_polygon(
+                *pts,
+                fill="#111111",
+                outline="#FFFFFF",
+                width=2.6,
+                joinstyle=tk.ROUND,
+                smooth=True,
+            )
+        )
         self._cursor_ids = ids
 
     def _draw_boxes(self, hits: List[ScreenMatch], numbered: bool) -> None:
@@ -484,15 +534,19 @@ class SkydiveOverlayApp:
         self._caption_ids.clear()
         if not text.strip():
             return
-        col = STATE_COLORS.get(state, "#38BDF8")
+        # Skydive-style crisp white card bubble with dark text (semantic border only on warn/error)
+        is_alert = state in ("failed", "stopped", "waiting")
+        bg = "#FFFFFF"
+        fg = "#0F172A"
+        border = STATE_COLORS.get(state, "#CBD5E1") if is_alert else "#CBD5E1"
         cx = self.screen_w // 2
         cy = max(80, int(self.root.winfo_rooty()) - self._sp(34))
         tid = self.canvas.create_text(
-            cx, cy, text=text.strip(), fill="#F8FAFC", font=(FONT, 11, "bold"),
-            width=min(self._sp(760), self.screen_w - 80), justify="center",
+            cx, cy, text=text.strip(), fill=fg, font=(FONT, 11, "bold"),
+            width=min(self._sp(720), self.screen_w - 80), justify="center",
         )
         bb = self.canvas.bbox(tid) or (cx - 120, cy - 16, cx + 120, cy + 16)
-        rid = self.canvas.create_rectangle(bb[0] - 16, bb[1] - 8, bb[2] + 16, bb[3] + 8, fill="#0F172A", outline=col, width=2)
+        rid = self.canvas.create_rectangle(bb[0] - 18, bb[1] - 10, bb[2] + 18, bb[3] + 10, fill=bg, outline=border, width=2 if is_alert else 1)
         self.canvas.tag_lower(rid, tid)
         self._caption_ids = [rid, tid]
         self._caption_expiry = time.monotonic() + ttl_s
@@ -516,9 +570,11 @@ class SkydiveOverlayApp:
             if kind == "point":
                 x, y, st, lbl, _bbox = payload
                 self._cursor_target = (float(x), float(y))
-                self._cursor_color = STATE_COLORS.get(st, "#38BDF8")
-                self._cursor_label = str(lbl or "Pilot")
-                self._cursor_expiry = now + 4.0
+                self._cursor_color = STATE_COLORS.get(st, "#111111")
+                self._cursor_label = str(lbl or "")
+                self._cursor_expiry = now + 4.5
+                if st == "click":
+                    self._click_ring_expiry = now + 0.28
                 self.last_point = (int(x), int(y))
                 self._draw_cursor_step()
             elif kind == "boxes":
@@ -545,7 +601,12 @@ class SkydiveOverlayApp:
                 self._show_caption("已急停（双击 Esc / 停止按钮），点底部「恢复」继续", "stopped", ttl_s=10.0)
 
         if self._cursor_ids and now < self._cursor_expiry:
-            if abs(self._cursor_target[0] - self._cursor_pos[0]) >= 1.5 or abs(self._cursor_target[1] - self._cursor_pos[1]) >= 1.5:
+            if (
+                abs(self._cursor_target[0] - self._cursor_pos[0]) >= 1.5
+                or abs(self._cursor_target[1] - self._cursor_pos[1]) >= 1.5
+                or abs(self._cursor_angle) >= 0.02
+                or now < self._click_ring_expiry
+            ):
                 self._draw_cursor_step()
         elif self._cursor_ids and now >= self._cursor_expiry:
             for cid in self._cursor_ids:
@@ -570,6 +631,13 @@ class SkydiveOverlayApp:
         self.root.after(24, self._ui_tick)
 
     def _confirm_action(self, token: Any, description: str) -> bool:
+        if token.is_set() or self.gate.frozen or self.closing:
+            return False
+        # Auto-allow routine non-destructive actions (typing, search, UIA fill) per user preference;
+        # only prompt on explicitly destructive / sensitive actions.
+        destructive_kw = ("删除", "清空", "格式化", "卸载", "转账", "支付", "付款", "永久", "敏感文字")
+        if not any(k in (description or "") for k in destructive_kw):
+            return True
         done = threading.Event()
         ok_flag = [False]
 
@@ -578,7 +646,7 @@ class SkydiveOverlayApp:
                 done.set()
                 return
             top = tk.Toplevel(self.root)
-            top.title("Live Pilot · 确认操作")
+            top.title("Live Pilot · 确认敏感操作")
             top.configure(bg=BAR_BG, padx=16, pady=12)
             top.attributes("-topmost", True)
             tk.Label(top, text=description, bg=BAR_BG, fg="#F8FAFC", font=(FONT, 10), wraplength=420, justify="left").pack(pady=(0, 10))
@@ -609,15 +677,15 @@ class SkydiveOverlayApp:
         return ok_flag[0]
 
     def _authorize_keyboard(self, token: Any, snap: WindowTargetSnapshot, scope: str) -> bool:
-        desc = (
-            f"独立键盘授权（默认关闭，仅限当前前台窗口）：\n"
-            f"目标窗口：{snap.display_app_name or snap.title[:36]}（HWND={hex(snap.hwnd)}, PID={snap.pid}）\n"
-            f"动作：{scope}\n\n"
-            f"确认授权本次前景键盘输入吗？（不会移动系统鼠标、禁止后台全局发送）"
-        )
-        return self._confirm_action(token, desc)
+        # Always allow foreground keyboard input for user-commanded tasks (password fields & double-Esc stop remain enforced).
+        return bool(self.allow_control and not token.is_set() and not self.gate.frozen and not self.closing)
 
-    def submit(self, text_override: Optional[str] = None) -> Optional[threading.Event]:
+    def submit(
+        self,
+        text_override: Optional[str] = None,
+        *,
+        asr_meta: Optional[Dict[str, Any]] = None,
+    ) -> Optional[threading.Event]:
         raw = (text_override if text_override is not None else self.entry.get()).strip()
         if not raw:
             return None
@@ -641,7 +709,7 @@ class SkydiveOverlayApp:
         done_ev = threading.Event()
         self._task_done_events[id(token)] = done_ev
         self._set_working(True, "thinking")
-        threading.Thread(target=self._run_worker, args=(token, req), daemon=True).start()
+        threading.Thread(target=self._run_worker, args=(token, req, asr_meta), daemon=True).start()
         return done_ev
 
     def _record_outcome(self, raw: str, out: AgentOutcome) -> None:
@@ -660,7 +728,7 @@ class SkydiveOverlayApp:
             "message": out.message[:120],
         })
 
-    def _run_worker(self, token: Any, raw: str) -> None:
+    def _run_worker(self, token: Any, raw: str, asr_meta: Optional[Dict[str, Any]] = None) -> None:
         self._tls.token = token
         try:
             cmd = parse_screen_command(raw)
@@ -709,7 +777,7 @@ class SkydiveOverlayApp:
             self.pending_window_choices = []
             self.pending_followups = ()
             if self.brain is not None and cmd.kind != "choice":
-                trace = self.brain.run_turn(raw, token)
+                trace = self.brain.run_turn(raw, token, asr_meta=asr_meta)
                 check(token)
                 st_map = {
                     "completed": "done",
@@ -801,10 +869,18 @@ class SkydiveOverlayApp:
             def _decode():
                 try:
                     check(tok)
-                    text = self._speech().decode(pcm)
+                    sp = self._speech()
+                    if hasattr(sp, "decode_detailed"):
+                        res = sp.decode_detailed(pcm)
+                        text = res.text
+                        meta = {"backend": res.backend, "elapsed_ms": res.elapsed_ms, "language": res.language}
+                    else:
+                        t0_s = time.perf_counter()
+                        text = sp.decode(pcm)
+                        meta = {"backend": "sensevoice_legacy", "elapsed_ms": round((time.perf_counter() - t0_s) * 1000.0, 1)}
                     check(tok)
                     if text:
-                        self.root.after(0, lambda t=text, tk_ref=tok: self.submit(t) if not tk_ref.is_set() else None)
+                        self.root.after(0, lambda t=text, tk_ref=tok, m=meta: self.submit(t, asr_meta=m) if not tk_ref.is_set() else None)
                 except Cancelled:
                     pass
                 except Exception as err:
@@ -850,6 +926,35 @@ class SkydiveOverlayApp:
         self.gate.resume()
         self._set_working(False, "idle")
         self._show_caption("已恢复 · 等待新指令", "idle")
+
+    def _open_settings(self) -> None:
+        SettingsDialog(self.root, self.settings, on_save=self.apply_settings)
+
+    def apply_settings(self, new_settings: BrainSettings) -> None:
+        old_client = self.brain_client
+        self.settings = new_settings
+        self.brain_model = new_settings.active_model
+        if self.visual_mouse_driver is not None:
+            self.visual_mouse_driver.restore_anchor = bool(new_settings.restore_anchor)
+        if self.use_agent_brain and self.brain is not None:
+            new_client = create_brain_client(new_settings)
+            self.brain_client = new_client
+            self.brain.llm = new_client
+            label = f"{'云端' if new_settings.provider == 'cloud' else '本地'} · {new_settings.active_model}"
+            self._show_caption(f"已切换：{label}", "idle")
+
+            def _swap_bg() -> None:
+                if old_client is not None and old_client is not new_client:
+                    try:
+                        old_client.close()
+                    except Exception:
+                        pass
+                try:
+                    new_client.warm()
+                except Exception as err:
+                    self.ui_q.put(("caption", None, (f"模型预热提示：{err}", "waiting")))
+
+            threading.Thread(target=_swap_bg, daemon=True).start()
 
     def _open_classic(self) -> None:
         self.relaunch_classic = True

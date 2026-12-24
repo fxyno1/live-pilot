@@ -55,7 +55,7 @@ class AppIndexTests(unittest.TestCase):
 
 
 class ToolRegistryAndBrainTests(unittest.TestCase):
-    def _make_brain(self, llm_replies, *, custom_tools=None):
+    def _make_brain(self, llm_replies, *, custom_tools=None, strict_guards=True):
         ents = [InstalledAppEntry(name="ZorbaNote", app_id="z.1", source="start_apps", exe_name="zorbanote.exe", launch_target="shell:AppsFolder\\z.1")]
         idx = AppIndex(cache_path=None, scanner=lambda: ents, window_enumerator=lambda: [])
         sa = Mock()
@@ -67,7 +67,7 @@ class ToolRegistryAndBrainTests(unittest.TestCase):
         llm = Mock()
         llm.model = "mock-brain"
         llm.chat_with_tools.side_effect = llm_replies
-        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, base_max_calls=6, hard_max_calls=8)
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, base_max_calls=6, hard_max_calls=8, strict_guards=strict_guards)
         return brain, reg, llm
 
     def test_registry_covers_all_five_domains_and_validates_args(self):
@@ -221,6 +221,411 @@ class ToolRegistryAndBrainTests(unittest.TestCase):
         sa.on_point.assert_called_once()
         self.assertEqual(sa.on_point.call_args.args[0], 478)
         self.assertEqual(sa.on_point.call_args.args[1], 118)
+
+    def test_v052_dedup_dictation_truncation_duplicate_launch_and_steering(self):
+        from unittest.mock import patch
+        from live_pilot.tool_registry import CORE_TOOL_NAMES
+
+        # 1. Multi-source dedup merges same product while keeping distinct editions/versions & alt targets
+        ents = [
+            InstalledAppEntry(name="Antigravity", app_id="a1", source="start_apps", launch_target="shell:AppsFolder\\a1"),
+            InstalledAppEntry(name="Antigravity", app_id="a1.lnk", source="start_menu_lnk", exe_name="antigravity.exe", launch_target="C:\\a.lnk"),
+            InstalledAppEntry(name="Antigravity IDE", app_id="a2", source="start_apps", exe_name="antigravity ide.exe", launch_target="shell:AppsFolder\\a2"),
+            InstalledAppEntry(name="微信开发者工具", app_id="wx1", source="start_apps", exe_name="微信开发者工具.exe", launch_target="shell:AppsFolder\\wx1"),
+        ]
+        # 2. >16 windows triggers windows_truncated=True while list_windows still finds window #18!
+        wins = [
+            WindowInfo(200 + i, 2000 + i, f"Win{i:02d}" if i != 17 else "DeepWindow18", "Custom", i % 2 == 0, f"w{i}.exe", "", "other", f"App{i:02d}" if i != 17 else "DeepWindow18")
+            for i in range(18)
+        ]
+        wins[0] = WindowInfo(200, 2000, "Antigravity Workspace", "Custom", False, "antigravity.exe", "", "ide", "Antigravity")
+        idx = AppIndex(cache_path=None, scanner=lambda: ents, window_enumerator=lambda **kw: wins)
+
+        hits_ag = idx.search_apps("Antigravity", limit=5)
+        names_ag = [h.name for h in hits_ag]
+        self.assertEqual(names_ag.count("Antigravity"), 1)
+        self.assertIn("Antigravity IDE", names_ag)
+        self.assertTrue(hits_ag[0].alt_launch_targets)
+        # Running app hides launch_target in compact dict so model prefers activate_window
+        self.assertNotIn("launch_target", hits_ag[0].to_compact_dict())
+
+        # Chinese verb+app concatenation recalls cleanly
+        zh_cands = idx.phonetic_candidates_for_utterance("关掉微信开发者工具")
+        self.assertTrue(zh_cands and zh_cands[0].name == "微信开发者工具")
+
+        # Literal dictation NEVER surfaces app phonetic candidates
+        self.assertEqual(idx.phonetic_candidates_for_utterance("输入：Antigravity"), [])
+
+        # Duplicate-launch guard reuses existing open window instead of spawning a second instance
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        self.assertIn("clear_annotations", reg.names())
+        self.assertEqual(len(reg.to_ollama_tools(CORE_TOOL_NAMES)), len(CORE_TOOL_NAMES))
+
+        with patch("live_pilot.tool_registry.activate_window_hwnd", return_value=True) as m_act, \
+             patch.object(idx, "launch_app") as m_launch:
+            res_reuse = reg.execute("launch_application", {"launch_target": "shell:AppsFolder\\a1", "name": "Antigravity"}, threading.Event())
+        self.assertTrue(res_reuse.ok)
+        self.assertEqual(res_reuse.status, "reused_existing_window")
+        m_act.assert_called_once()
+        m_launch.assert_not_called()
+
+        # >16 windows context sets windows_truncated=True and list_windows finds window #18
+        llm = Mock()
+        llm.model = "mock-brain"
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, tool_subset=CORE_TOOL_NAMES)
+        _env, diag = brain._build_env_context("把 DeepWindow18 切到前台")
+        self.assertTrue(diag["windows_truncated"])
+        self.assertEqual(diag["total_open_windows"], 18)
+        lw = reg.execute("list_windows", {"query": "DeepWindow18"}, threading.Event())
+        self.assertTrue(lw.ok and lw.data["count"] == 1 and lw.data["windows"][0]["hwnd"] == 217)
+
+        # Superseded steering_revision discards delayed LLM response without executing tool!
+        called = [0]
+        reg.register(ToolSpec("probe_act", "p", {"type": "object", "properties": {}}, lambda _a, _t: (called.__setitem__(0, called[0] + 1) or ToolResult(True, "ok", verified=True))))
+        def _slow_llm(*_a, **_kw):
+            brain._steering_revision += 1  # Simulate newer user utterance arriving mid-inference!
+            return ([{"function": {"name": "probe_act", "arguments": {}}}], "", {"wall_ms": 50})
+        llm.chat_with_tools.side_effect = _slow_llm
+        tr_sup = brain.run_turn("旧指令", threading.Event())
+        self.assertEqual(tr_sup.status, "cancelled")
+        self.assertEqual(called[0], 0)
+
+    def test_win64_sendinput_struct_size_and_no_hallucinated_done(self):
+        import ctypes, sys
+        from live_pilot.task_controller import _INPUT
+        if sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(_INPUT), 40)
+
+        # Anti-hallucination: failed side-effect + LLM claiming "已完成" must return failed!
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        llm = Mock()
+        llm.model = "mock-brain"
+        llm.chat_with_tools.side_effect = [
+            ([{"function": {"name": "activate_window", "arguments": {"query": "NonExistentApp"}}}], "", {"wall_ms": 10}),
+            ([], "我已在 NonExistentApp 中完成了操作。", {"wall_ms": 10}),
+            ([], "我已在 NonExistentApp 中完成了操作。", {"wall_ms": 10}),
+        ]
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm)
+        tr = brain.run_turn("打开 NonExistentApp", threading.Event())
+        self.assertEqual(tr.status, "failed")
+        self.assertEqual(tr.termination_reason, "tool_failed_no_hallucinated_done")
+        self.assertIn("未能完成", tr.final_message)
+
+
+class RouteBVisualMouseTests(unittest.TestCase):
+    def test_mouse_input_struct_size_and_extrainfo_tag(self):
+        import ctypes, sys
+        from live_pilot.input_monitor import PILOT_INPUT_EXTRA_INFO, PhysicalInputMonitor
+        from live_pilot.visual_mouse import (
+            MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_MOVE_NOCOALESCE,
+            MOUSEEVENTF_VIRTUALDESK,
+            _MOUSE_INPUT_STRUCT,
+            _make_mouse_input,
+        )
+
+        if sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(_MOUSE_INPUT_STRUCT), 40)
+
+        ev = _make_mouse_input(1000, 2000, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE)
+        self.assertEqual(ev.type, 0)
+        self.assertEqual(int(ev.u.mi.dwExtraInfo) & 0xFFFFFFFF, PILOT_INPUT_EXTRA_INFO)
+
+        # Tagged Pilot events are ignored as user activity; untagged physical events trigger user count!
+        mon = PhysicalInputMonitor(install_hooks=False)
+        mon.start()
+        self.assertFalse(mon.inject_test_event(kind="mouse", category="move", injected=True, extra_info=PILOT_INPUT_EXTRA_INFO, pt_xy=(100, 100)))
+        self.assertEqual(mon.snapshot().total_user_events, 0)
+        self.assertEqual(mon.snapshot().total_pilot_events, 1)
+        self.assertTrue(mon.inject_test_event(kind="mouse", category="move", injected=False, extra_info=0, pt_xy=(140, 140)))
+        self.assertEqual(mon.snapshot().total_user_events, 1)
+
+    def test_yield_on_physical_mouse_and_drag_leftup_cleanup(self):
+        from unittest.mock import patch
+        from live_pilot.input_monitor import PhysicalInputMonitor
+        from live_pilot.visual_mouse import MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SkydiveVisualMouseDriver
+
+        mon = PhysicalInputMonitor(install_hooks=False, idle_threshold_ms=0.0)
+        mon.start()
+        sent_flags = []
+
+        def _fake_send(inputs):
+            for inp in inputs:
+                f = int(inp.u.mi.dwFlags)
+                sent_flags.append(f)
+                # Simulate user physically moving mouse right after LEFTDOWN during drag!
+                if f == MOUSEEVENTF_LEFTDOWN:
+                    mon.inject_test_event(kind="mouse", category="move", injected=False, extra_info=0, pt_xy=(500, 500))
+            return (len(inputs), 0)
+
+        drv = SkydiveVisualMouseDriver(input_monitor=mon, idle_wait_s=0.05)
+        with patch.object(drv, "_send", side_effect=_fake_send), \
+             patch("live_pilot.visual_mouse._target_root_at", return_value=(0, 0)), \
+             patch("live_pilot.visual_mouse.get_cursor_pos", return_value=(100, 100)):
+            res = drv.drag(100, 100, 400, 400, token=threading.Event(), steps=6)
+
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "yielded")
+        self.assertTrue(res.yielded)
+        self.assertIn(MOUSEEVENTF_LEFTDOWN, sent_flags)
+        self.assertEqual(sent_flags[-1], MOUSEEVENTF_LEFTUP)
+
+    def test_extract_ocr_elements_winrt_word_rects_and_scaling(self):
+        from live_pilot.visual_mouse import extract_ocr_elements_with_xy
+
+        winrt_ocr = {
+            "ok": True,
+            "width": 1280,
+            "height": 800,
+            "lines": [
+                {"text": "Bottom Button", "words": [{"text": "Bottom", "x": 100, "y": 700, "w": 80, "h": 20}, {"text": "Button", "x": 190, "y": 700, "w": 70, "h": 20}]},
+                {"text": "Search bar", "words": [{"text": "Search", "x": 200, "y": 50, "w": 100, "h": 24}, {"text": "bar", "x": 310, "y": 50, "w": 40, "h": 24}]},
+                {"text": "LegacyBBox", "bbox": [10, 20, 90, 40]},
+            ],
+        }
+        elems = extract_ocr_elements_with_xy(winrt_ocr, origin_x=10, origin_y=20, frame_width=2560, frame_height=1600)
+        self.assertEqual(len(elems), 3)
+        # Sorted top-to-bottom: LegacyBBox (y=60->80), Search bar (y=62->144), Bottom Button
+        self.assertEqual(elems[0]["text"], "LegacyBBox")
+        self.assertEqual(elems[0]["xy"], [10 + 100, 20 + 60])
+        self.assertEqual(elems[1]["text"], "Search bar")
+        self.assertEqual(elems[1]["xy"], [10 + 550, 20 + 124])
+        self.assertEqual(elems[2]["text"], "Bottom Button")
+
+    def test_observe_screen_and_atomic_type_text_in_visual_mode(self):
+        from unittest.mock import patch
+        from live_pilot.screen_agent import ScreenFrame, WindowTargetSnapshot
+        from live_pilot.tool_registry import CORE_TOOL_NAMES
+        from PIL import Image
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.gate = Gate()
+        sa.is_user_idle = lambda: True
+        sa.authorize_keyboard_fn = lambda _t, _s, _sc: True
+        sa.capture_fn.return_value = ScreenFrame(
+            image=Image.new("RGB", (800, 600)),
+            jpeg_bytes=b"fake",
+            width=800,
+            height=600,
+            origin_x=0,
+            origin_y=0,
+        )
+        snap = WindowTargetSnapshot(hwnd=123, pid=456, title="Test", cls="Test", exe_name="test.exe", app_category="other", display_app_name="Test", client_rect_screen=(0, 0, 800, 600), window_rect=(0, 0, 800, 600), dpi=96)
+        sa._current_target_snapshot = Mock(return_value=snap)
+        sa.executor.type_text.return_value = Mock(ok=True, delivery="keyboard_sendinput", reason="")
+
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {
+            "ok": True, "width": 800, "height": 600,
+            "lines": [{"text": "Address", "words": [{"text": "Address", "x": 100, "y": 40, "w": 80, "h": 20}]}],
+        }
+        vm = Mock()
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm)
+
+        self.assertEqual(len(CORE_TOOL_NAMES), 24)
+        self.assertEqual(len(reg.to_ollama_tools(CORE_TOOL_NAMES)), 24)
+        # type_text schema has no submit_enter bundling!
+        tt_props = reg.get("type_text").parameters["properties"]
+        self.assertNotIn("submit_enter", tt_props)
+
+        obs = reg.execute("observe_screen", {"include_ocr": True}, threading.Event())
+        self.assertTrue(obs.ok)
+        self.assertEqual(obs.data["elements"], [{"text": "Address", "xy": [140, 50]}])
+
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 123, "focus_hwnd": 123}):
+            tr = reg.execute("type_text", {"text": "Google Earth"}, threading.Event())
+        self.assertTrue(tr.ok)
+        self.assertEqual(tr.status, "typed")
+        sa.executor.type_text.assert_called_once()
+        self.assertTrue(sa.executor.type_text.call_args.kwargs["allow_overwrite_selected"])
+
+        # as_draft=True in visual mode also types atomically into focused input (never auto-sends Enter!)
+        sa.executor.type_text.reset_mock()
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 123, "focus_hwnd": 123}):
+            td = reg.execute("type_text", {"text": "已解决", "as_draft": True}, threading.Event())
+        self.assertTrue(td.ok)
+        self.assertEqual(td.status, "draft_typed")
+        self.assertTrue(td.data["as_draft"])
+        sa.executor.type_text.assert_called_once()
+
+    def test_anchor_restore_and_overlay_only_move(self):
+        from unittest.mock import patch
+        from live_pilot.input_monitor import PhysicalInputMonitor
+        from live_pilot.visual_mouse import (
+            MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP,
+            SkydiveVisualMouseDriver,
+        )
+
+        mon = PhysicalInputMonitor(install_hooks=False, idle_threshold_ms=0.0)
+        mon.start()
+        points = []
+        sent_batches = []
+        drv = SkydiveVisualMouseDriver(
+            input_monitor=mon,
+            idle_wait_s=0.05,
+            on_point=lambda x, y, st, lbl, _bb: points.append((x, y, st)),
+        )
+        self.assertTrue(drv.restore_anchor)
+        with patch.object(drv, "_send", side_effect=lambda ins: (sent_batches.append([int(i.u.mi.dwFlags) for i in ins]) or (len(ins), 0))), \
+             patch("live_pilot.visual_mouse._target_root_at", return_value=(0, 0)), \
+             patch("live_pilot.visual_mouse.get_cursor_pos", return_value=(1200, 300)):
+            # move_abs moves ONLY overlay pointer, ZERO SendInput calls!
+            rm = drv.move_abs(400, 500, token=threading.Event())
+            self.assertTrue(rm.ok)
+            self.assertEqual(len(sent_batches), 0)
+            self.assertTrue(points and points[-1][:2] == (400, 500))
+
+            # click_at atomically sends [move(target), down, up, move(anchor)] restoring OS cursor!
+            rc = drv.click_at(600, 700, token=threading.Event())
+            self.assertTrue(rc.ok)
+            self.assertTrue(rc.restored)
+            self.assertEqual(len(sent_batches), 1)
+            flags = sent_batches[0]
+            self.assertEqual(len(flags), 4)
+            self.assertEqual(flags[1], MOUSEEVENTF_LEFTDOWN)
+            self.assertEqual(flags[2], MOUSEEVENTF_LEFTUP)
+            self.assertEqual(flags[0], flags[3])  # Both are abs virtual-desktop move (target -> anchor)
+
+
+class CloudBrainAndSettingsTests(unittest.TestCase):
+    def test_settings_roundtrip_and_openai_message_conversion(self):
+        import tempfile
+        from live_pilot.cloud_brain import (
+            BrainSettings,
+            OpenAICompatBrainClient,
+            _to_openai_messages,
+            load_settings,
+            save_settings,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            s = BrainSettings(
+                provider="cloud",
+                api_base="https://api.deepseek.com/v1",
+                api_key="sk-secret-test-key-123456",
+                cloud_model="deepseek-chat",
+                vision_enabled=False,
+                restore_anchor=True,
+            )
+            save_settings(s, p)
+            loaded = load_settings(p)
+            self.assertEqual(loaded.provider, "cloud")
+            self.assertEqual(loaded.cloud_model, "deepseek-chat")
+            self.assertEqual(loaded.api_key, "sk-secret-test-key-123456")
+            self.assertNotIn("sk-secret", json.dumps(loaded.redacted_summary()))
+
+        cli = OpenAICompatBrainClient(api_base="https://api.deepseek.com/v1", api_key="sk-secret-123456", model="deepseek-chat")
+        self.assertNotIn("sk-secret-123456", cli._sanitize_error("bad key sk-secret-123456 rejected"))
+
+        msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "search_apps", "arguments": {"query": "Edge"}}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": '{"ok":true}'},
+            {"role": "user", "content": [{"type": "text", "text": "看屏"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]},
+        ]
+        # Pure text (DeepSeek) strips image_url parts cleanly!
+        oai_txt = _to_openai_messages(msgs, supports_vision=False)
+        self.assertEqual(oai_txt[0]["tool_calls"][0]["id"], "c1")
+        self.assertEqual(oai_txt[0]["tool_calls"][0]["function"]["arguments"], '{"query": "Edge"}')
+        self.assertEqual(oai_txt[1]["tool_call_id"], "c1")
+        self.assertEqual(oai_txt[2]["content"], "看屏")
+        # Vision mode keeps image_url parts intact!
+        oai_vis = _to_openai_messages(msgs, supports_vision=True)
+        self.assertIsInstance(oai_vis[2]["content"], list)
+
+    def test_recovery_nudge_lets_model_retry_once_after_not_found(self):
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        reg.register(ToolSpec("fake_win_key", "press win", {"type": "object", "properties": {}}, lambda _a, _t: ToolResult(True, "hotkey", verified=True, side_effect=True), side_effect=True))
+
+        llm = Mock()
+        llm.model = "mock-cloud"
+        llm.supports_vision = False
+        llm.chat_with_tools.side_effect = [
+            ([{"id": "c1", "function": {"name": "activate_window", "arguments": {"query": "StartMenu"}}}], "", {"wall_ms": 20}),
+            ([], "找不到 StartMenu。", {"wall_ms": 20}),  # Triggers 1-time recovery nudge!
+            ([{"id": "c2", "function": {"name": "fake_win_key", "arguments": {}}}], "", {"wall_ms": 20}),
+            ([], "已按 Win 键打开开始菜单。", {"wall_ms": 20}),
+        ]
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm)
+        tr = brain.run_turn("打开开始菜单", threading.Event())
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual([s["tool"] for s in tr.steps], ["activate_window", "fake_win_key"])
+
+    def test_agent_brain_calls_openai_compat_client_signature(self):
+        from unittest.mock import patch
+        from live_pilot.cloud_brain import OpenAICompatBrainClient
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        cli = OpenAICompatBrainClient(api_base="https://api.deepseek.com/v1", api_key="sk-test", model="deepseek-chat")
+        fake_http = {
+            "choices": [{"message": {"content": "好的，已就绪。", "tool_calls": []}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+        with patch.object(cli, "_post_json", return_value=fake_http) as m_post:
+            brain = AgentBrain(registry=reg, app_index=idx, llm_client=cli)
+            tr = brain.run_turn("你好", threading.Event())
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(tr.final_message, "好的，已就绪。")
+        m_post.assert_called_once()
+
+    def test_all_operations_warn_after_30_instead_of_stopping(self):
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        calls = {"obs": 0, "key": 0}
+        reg.register(ToolSpec("observe_screen", "mock obs", {"type": "object", "properties": {"include_ocr": {"type": "boolean"}}}, lambda _a, _t: (calls.__setitem__("obs", calls["obs"] + 1) or ToolResult(True, "observed", verified=True))))
+        reg.register(ToolSpec("press_key", "mock key", {"type": "object", "properties": {"key": {"type": "string"}}}, lambda _a, _t: (calls.__setitem__("key", calls["key"] + 1) or ToolResult(True, "hotkey", verified=True, side_effect=True)), side_effect=True))
+
+        warns = []
+        llm = Mock()
+        llm.model = "mock-cloud"
+        llm.chat_with_tools.side_effect = (
+            [([{"id": f"k{i}", "function": {"name": "press_key", "arguments": {"key": "enter"}}}], "", {"wall_ms": 1}) for i in range(32)]
+            + [([], "全部完成。", {"wall_ms": 1})]
+        )
+        brain = AgentBrain(
+            registry=reg,
+            app_index=idx,
+            llm_client=llm,
+            on_warning=warns.append,
+            base_max_calls=40,
+            hard_max_calls=50,
+            max_repeat_warn=30,
+        )
+        tr = brain.run_turn("连续按回车", threading.Event())
+        self.assertEqual(calls["key"], 32)  # NOT stopped at 1 or 30!
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(len(warns), 2)     # Warned on calls #31 and #32!
+        self.assertIn("31 次", warns[0])
+        self.assertIn("32 次", warns[1])
+
+        # Strict opt-in mode still blocks at 30 consecutive observe calls
+        llm2 = Mock()
+        llm2.model = "mock-cloud"
+        llm2.chat_with_tools.side_effect = [
+            ([{"id": f"c{i}", "function": {"name": "observe_screen", "arguments": {"include_ocr": True}}}], "", {"wall_ms": 1})
+            for i in range(32)
+        ]
+        brain2 = AgentBrain(registry=reg, app_index=idx, llm_client=llm2, base_max_calls=35, hard_max_calls=40, max_consecutive_observe=30, strict_guards=True)
+        tr2 = brain2.run_turn("严格模式观察", threading.Event())
+        self.assertEqual(calls["obs"], 30)
+        self.assertEqual(tr2.termination_reason, "duplicate_tool_call")
 
 
 if __name__ == "__main__":

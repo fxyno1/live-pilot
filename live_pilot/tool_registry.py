@@ -27,8 +27,39 @@ from .app_index import (
     AppIndex,
     activate_window_hwnd,
     close_window_hwnd,
+    get_foreground_focus_info,
+    get_ms_since_last_user_input,
     get_window_rect,
+    is_window_elevated,
     minimize_window_hwnd,
+)
+
+# Streamlined high-separation Skydive-style visual-first tool subset (default for AgentBrain).
+CORE_TOOL_NAMES: Tuple[str, ...] = (
+    "observe_screen",
+    "list_windows",
+    "inspect_window",
+    "locate_element",
+    "locate_icon",
+    "get_recent_actions",
+    "search_apps",
+    "launch_application",
+    "activate_window",
+    "minimize_window",
+    "close_window",
+    "click_at",
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll_at",
+    "clear_annotations",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "search_files",
+    "read_document",
+    "reply_user",
 )
 from .assistant_local import check
 from .doc_actions import READABLE_EXTS, read_document_safe, validate_safe_path
@@ -147,8 +178,11 @@ class ToolRegistry:
     def specs(self) -> List[ToolSpec]:
         return list(self._tools.values())
 
-    def to_ollama_tools(self) -> List[Dict[str, Any]]:
-        return [t.to_ollama_tool() for t in self._tools.values()]
+    def to_ollama_tools(self, allowed_names: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        if allowed_names is None:
+            return [t.to_ollama_tool() for t in self._tools.values()]
+        allow = set(allowed_names)
+        return [t.to_ollama_tool() for name, t in self._tools.items() if name in allow]
 
     def execute(self, name: str, raw_args: Any, token: Any) -> ToolResult:
         check(token)
@@ -211,6 +245,7 @@ def build_default_tool_registry(
     on_document_preview: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_draft_preview: Optional[Callable[[str, str], None]] = None,
     extra_file_roots: Sequence[str] = (),
+    visual_mouse: Optional[Any] = None,
 ) -> ToolRegistry:
     """Register all 5 general desktop-control domains into a unified `ToolRegistry`."""
     reg = ToolRegistry()
@@ -263,13 +298,22 @@ def build_default_tool_registry(
         wins = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
         frame = screen_agent.capture_fn()
         lines_txt: List[str] = []
+        elements: List[Dict[str, Any]] = []
         if args.get("include_ocr", True):
             ocr_res = grounder.ocr.recognize(frame.jpeg_bytes)
             if ocr_res.get("ok"):
-                for ln in (ocr_res.get("lines") or [])[:40]:
-                    t = str(ln.get("text") or "").strip()
-                    if t:
-                        lines_txt.append(t[:80])
+                from .visual_mouse import extract_ocr_elements_with_xy
+                elements = extract_ocr_elements_with_xy(
+                    ocr_res,
+                    origin_x=getattr(frame, "origin_x", 0),
+                    origin_y=getattr(frame, "origin_y", 0),
+                    limit=42,
+                    frame_width=frame.width,
+                    frame_height=frame.height,
+                )
+                lines_txt = [e["text"] for e in elements[:36]]
+        fg = get_foreground_focus_info()
+        fg_win = next((w for w in wins if int(w.hwnd) == int(fg.get("fg_hwnd") or 0)), None)
         cur = getattr(screen_agent, "active_target", None)
         return ToolResult(
             True,
@@ -277,7 +321,10 @@ def build_default_tool_registry(
             verified=True,
             data={
                 "screen_size": [frame.width, frame.height],
-                "active_target": {"hwnd": cur.hwnd, "title": cur.title[:60], "app": cur.display_app_name} if cur else None,
+                "foreground": {"hwnd": fg_win.hwnd, "app": fg_win.display_app_name, "title": fg_win.title[:56]} if fg_win else {"hwnd": fg.get("fg_hwnd", 0)},
+                "active_target": {"hwnd": cur.hwnd, "title": cur.title[:56], "app": cur.display_app_name} if cur else None,
+                "elements": elements,
+                "text_preview": lines_txt[:24],
                 "windows": [
                     {
                         "hwnd": w.hwnd,
@@ -324,6 +371,7 @@ def build_default_tool_registry(
 
     def _h_list_windows(args: Dict[str, Any], _token: Any) -> ToolResult:
         wins = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
+        total_open = len(wins)
         flt = str(args.get("query") or "").strip().casefold()
         if flt:
             wins = [w for w in wins if flt in w.title.casefold() or flt in (w.display_app_name or "").casefold() or flt in (w.exe_name or "").casefold()]
@@ -332,6 +380,7 @@ def build_default_tool_registry(
             "ok",
             verified=True,
             data={
+                "total_open_windows": total_open,
                 "count": len(wins),
                 "windows": [
                     {
@@ -343,7 +392,7 @@ def build_default_tool_registry(
                         "title": w.title[:64],
                         "minimized": w.is_minimized,
                     }
-                    for w in wins[:24]
+                    for w in wins[:40]
                 ],
             },
         )
@@ -468,7 +517,10 @@ def build_default_tool_registry(
         q = str(args.get("query") or "")
         src = str(args.get("source") or "")
         cands = app_index.search_apps(q, source_filter=src, limit=int(args.get("limit") or 6), exclude_hwnds=exclude_hwnds_getter())
-        return ToolResult(True, "ok", verified=True, data={"query": q, "candidates": [c.to_compact_dict() for c in cands]})
+        data: Dict[str, Any] = {"query": q, "candidates": [c.to_compact_dict() for c in cands]}
+        if not cands and any("\u4e00" <= ch <= "\u9fff" for ch in q):
+            data["hint"] = "未找到中文名匹配；本机部分软件以英文名安装，请改用对应的英文产品名再调用一次 search_apps 或 list_windows。"
+        return ToolResult(True, "ok", verified=True, data=data)
 
     def _h_search_running_apps(args: Dict[str, Any], _token: Any) -> ToolResult:
         q = str(args.get("query") or "")
@@ -495,7 +547,33 @@ def build_default_tool_registry(
         else:
             return ToolResult(False, "not_indexed", error="未在本地应用索引中找到该启动目标，请先调用 search_apps")
 
-        before_hwnds = {w.hwnd for w in app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())}
+        # Duplicate-launch guard: if this app already has an open window, reuse & activate it instead of opening a second instance!
+        cur_open = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
+        target_exe = (entry.exe_name if entry is not None else "").lower()
+        target_name_k = (entry.name if entry is not None else name_hint).strip().casefold()
+        existing = None
+        for w in cur_open:
+            if target_exe and w.exe_name and w.exe_name.lower() == target_exe:
+                existing = w
+                break
+            if target_name_k and w.display_app_name and w.display_app_name.strip().casefold() == target_name_k:
+                existing = w
+                break
+        if existing is not None:
+            on_status("正在切换窗口")
+            ok_act = activate_window_hwnd(existing.hwnd, existing.pid, token, timeout_s=1.5)
+            screen_agent.bind_window(existing)
+            app_index.record_mention(existing.display_app_name or existing.title[:20])
+            return ToolResult(
+                ok_act,
+                "reused_existing_window" if ok_act else "foreground_blocked",
+                verified=ok_act,
+                side_effect=True,
+                data={"hwnd": existing.hwnd, "pid": existing.pid, "title": existing.title[:60], "app": existing.display_app_name, "reused": True},
+                error="" if ok_act else "目标应用已打开，尝试置前被系统前台锁或权限拦截（未重复启动）",
+            )
+
+        before_hwnds = {w.hwnd for w in cur_open}
         ok, info = app_index.launch_app(entry_target, token)
         if not ok:
             return ToolResult(False, "launch_failed", error=info, side_effect=True)
@@ -523,19 +601,38 @@ def build_default_tool_registry(
         return ToolResult(True, "launched_pending_window", verified=False, side_effect=True, data={"info": info})
 
     def _h_activate_window(args: Dict[str, Any], token: Any) -> ToolResult:
-        win, err = _resolve_win_arg(int(args.get("hwnd") or 0), str(args.get("query") or ""))
+        q = str(args.get("query") or "")
+        win, err = _resolve_win_arg(int(args.get("hwnd") or 0), q)
         if win is None:
-            return ToolResult(False, "not_found", error=err)
+            installed_hits = app_index.search_apps(q, limit=3, exclude_hwnds=exclude_hwnds_getter()) if q else []
+            data_nf: Dict[str, Any] = {}
+            hint = ""
+            if installed_hits:
+                data_nf["installed_candidates"] = [c.to_compact_dict() for c in installed_hits]
+                top_tgt = installed_hits[0].launch_target
+                if top_tgt:
+                    hint = f"该应用当前未打开，请先调用 launch_application(launch_target={top_tgt!r}, name={installed_hits[0].name!r}) 启动它。"
+            return ToolResult(False, "not_found", data=data_nf, error=(hint or err))
         on_status("正在切换窗口")
+        ms_idle = get_ms_since_last_user_input()
         ok = activate_window_hwnd(win.hwnd, win.pid, token)
         screen_agent.bind_window(win)
         app_index.record_mention(win.display_app_name or win.title[:20])
+        if not ok and is_window_elevated(win.hwnd, win.pid):
+            return ToolResult(
+                False,
+                "elevated_blocked",
+                verified=False,
+                side_effect=True,
+                data={"hwnd": win.hwnd, "pid": win.pid, "title": win.title[:60], "app": win.display_app_name, "elevated": True, "ms_since_user_input": ms_idle},
+                error="目标窗口以管理员权限（高完整性级别）运行，Windows UIPI 拦截了普通权限置前（未移动用户鼠标）",
+            )
         return ToolResult(
             ok,
             "activated" if ok else "foreground_blocked",
             verified=ok,
             side_effect=True,
-            data={"hwnd": win.hwnd, "pid": win.pid, "title": win.title[:60], "app": win.display_app_name},
+            data={"hwnd": win.hwnd, "pid": win.pid, "title": win.title[:60], "app": win.display_app_name, "ms_since_user_input": ms_idle},
             error="" if ok else "已尝试置前，但 Windows 前台锁或权限限制阻止了该窗口获取焦点（未移动用户鼠标）",
         )
 
@@ -543,6 +640,8 @@ def build_default_tool_registry(
         win, err = _resolve_win_arg(int(args.get("hwnd") or 0), str(args.get("query") or ""))
         if win is None:
             return ToolResult(False, "not_found", error=err)
+        if is_window_elevated(win.hwnd, win.pid):
+            return ToolResult(False, "elevated_blocked", verified=False, data={"hwnd": win.hwnd, "elevated": True}, error="目标窗口以管理员权限运行，普通权限无法最小化它")
         ok = minimize_window_hwnd(win.hwnd, win.pid)
         return ToolResult(ok, "minimized" if ok else "failed", verified=ok, side_effect=True, data={"hwnd": win.hwnd, "title": win.title[:60]})
 
@@ -556,6 +655,8 @@ def build_default_tool_registry(
             return ToolResult(False, "not_found", error=err)
         if int(win.hwnd) in excl:
             return ToolResult(False, "blocked_self", error="不能关闭 Live Pilot 自身窗口")
+        if is_window_elevated(win.hwnd, win.pid):
+            return ToolResult(False, "elevated_blocked", verified=False, data={"hwnd": win.hwnd, "title": win.title[:60], "elevated": True}, error="目标窗口以管理员权限（高完整性级别）运行，Windows UIPI 拦截了关闭消息（未强杀进程、未动系统鼠标）")
         on_status("正在关闭窗口")
         rect = get_window_rect(win.hwnd)
         if rect is not None and rect[0] > -10000 and rect[1] > -10000 and hasattr(screen_agent, "on_point"):
@@ -613,18 +714,113 @@ def build_default_tool_registry(
 
     # ── 3. Independent Pointer & UI Actions (ZERO OS mouse injection!) ─────
 
+    def _sync_target_from_hwnd(hwnd: int) -> None:
+        if not hwnd:
+            return
+        wins = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
+        hit = next((w for w in wins if int(w.hwnd) == int(hwnd)), None)
+        if hit is not None:
+            screen_agent.bind_window(hit)
+
+    def _run_visual_click_xy(x: int, y: int, *, button: str = "left", double: bool = False, label: str = "", token: Any) -> ToolResult:
+        on_status(f"正在点击「{label[:12]}」" if label else "正在点击")
+        vres = visual_mouse.click_at(int(x), int(y), button=button, double=double, token=token, label=label)
+        if vres.ok and vres.target_hwnd:
+            _sync_target_from_hwnd(vres.target_hwnd)
+        return ToolResult(
+            vres.ok,
+            vres.status,
+            verified=vres.ok,
+            side_effect=True,
+            outcome_unknown=False,
+            data={
+                "delivery": "visual_sendinput",
+                "xy": list(vres.xy),
+                "hwnd": vres.target_hwnd,
+                "button": button,
+                "double": double,
+                "yielded": vres.yielded,
+                "system_mouse_injected": True,
+            },
+            error="" if vres.ok else (vres.error or vres.status),
+        )
+
+    def _h_click_at(args: Dict[str, Any], token: Any) -> ToolResult:
+        x, y = int(args["x"]), int(args["y"])
+        btn = "right" if str(args.get("button") or "left").lower() == "right" else "left"
+        dbl = bool(args.get("double", False))
+        lbl = str(args.get("label") or "")
+        if visual_mouse is not None:
+            return _run_visual_click_xy(x, y, button=btn, double=dbl, label=lbl, token=token)
+        return ToolResult(False, "unsupported", error="当前未启用视觉鼠标模式，请使用 click(target=...) 独立控件操作")
+
+    def _h_drag(args: Dict[str, Any], token: Any) -> ToolResult:
+        x0, y0, x1, y1 = int(args["x0"]), int(args["y0"]), int(args["x1"]), int(args["y1"])
+        if visual_mouse is None:
+            return ToolResult(False, "unsupported", error="当前独立指针后端不支持后台拖拽（绝不动系统鼠标）")
+        on_status("正在拖拽")
+        vres = visual_mouse.drag(x0, y0, x1, y1, token=token)
+        if vres.ok and vres.target_hwnd:
+            _sync_target_from_hwnd(vres.target_hwnd)
+        return ToolResult(vres.ok, vres.status, verified=vres.ok, side_effect=True, data={"delivery": "visual_sendinput", "from": [x0, y0], "to": [x1, y1], "yielded": vres.yielded}, error="" if vres.ok else vres.error)
+
+    def _h_scroll_at(args: Dict[str, Any], token: Any) -> ToolResult:
+        direction = "up" if str(args.get("direction") or "down").lower() in ("up", "上") else "down"
+        notches = max(1, min(12, int(args.get("notches") or 4)))
+        if visual_mouse is None:
+            return _h_scroll(args, token)
+        fr = screen_agent.capture_fn()
+        x = int(args.get("x") or (fr.origin_x + fr.width // 2))
+        y = int(args.get("y") or (fr.origin_y + fr.height // 2))
+        on_status("正在滚动")
+        vres = visual_mouse.scroll_at(x, y, direction=direction, notches=notches, token=token)
+        return ToolResult(vres.ok, vres.status, verified=vres.ok, side_effect=True, data={"delivery": "visual_sendinput", "xy": list(vres.xy), "direction": direction, "notches": notches, "yielded": vres.yielded}, error="" if vres.ok else vres.error)
+
     def _run_screen_click(kind: str, args: Dict[str, Any], token: Any) -> ToolResult:
         target = str(args["target"])
         on_status(f"正在操作「{q_short}」" if (q_short := target[:14]) else "正在操作")
+        if visual_mouse is not None:
+            btn = "right" if kind == "right_click" else "left"
+            dbl = (kind == "double_click")
+            # 1. Try locating visible text via OCR first
+            loc_out = screen_agent.run_command(ScreenCommand("locate", target=target, raw=target), token, allow_control=False)
+            if loc_out.status == "located" and loc_out.matches:
+                cx, cy = loc_out.matches[0].center_xy
+                return _run_visual_click_xy(cx, cy, button=btn, double=dbl, label=target, token=token)
+            if loc_out.status == "ambiguous" and loc_out.matches:
+                return ToolResult(
+                    False,
+                    "ambiguous",
+                    data={"matches": [{"text": m.text, "xy": list(m.center_xy)} for m in loc_out.matches[:6]]},
+                    error=f"找到多个「{target}」，请结合坐标调用 click_at 或向用户确认",
+                )
+            # 2. Fallback to vision model icon grounding when OCR doesn't see it (e.g. search box / icon!)
+            fr = screen_agent.capture_fn()
+            try:
+                nx, ny = screen_agent.model.icon(target, fr.get_vlm_jpeg(max_edge=960), token)
+                px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
+                py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
+                return _run_visual_click_xy(px, py, button=btn, double=dbl, label=target, token=token)
+            except Exception as exc:
+                if type(exc).__name__ == "Cancelled":
+                    raise
+                return ToolResult(False, "not_found", error=f"屏幕上未找到「{target}」（OCR 和视觉定位均未命中）")
         out = screen_agent.run_command(ScreenCommand(kind, target=target, raw=target), token, allow_control=True)
+        elevated = bool(out.target_hwnd and out.status not in ("clicked", "located") and is_window_elevated(out.target_hwnd, out.target_pid))
+        status = "elevated_blocked" if elevated else out.status
+        err_msg = (
+            "目标窗口以管理员权限（高完整性级别）运行，Windows UIPI 拦截了后台独立操作（未动系统鼠标）"
+            if elevated
+            else ("" if out.status == "clicked" else out.message)
+        )
         return ToolResult(
             out.status in ("clicked", "located"),
-            out.status,
+            status,
             verified=bool(out.verified),
             side_effect=True,
-            outcome_unknown=(out.status == "unverified"),
-            data={"delivery": out.delivery, "hwnd": out.target_hwnd, "message": out.message, "system_mouse_injected": out.system_mouse_injected},
-            error="" if out.status == "clicked" else out.message,
+            outcome_unknown=(status == "unverified"),
+            data={"delivery": out.delivery, "hwnd": out.target_hwnd, "message": out.message, "system_mouse_injected": out.system_mouse_injected, "elevated": elevated},
+            error=err_msg,
         )
 
     def _h_move_pointer(args: Dict[str, Any], _token: Any) -> ToolResult:
@@ -657,16 +853,27 @@ def build_default_tool_registry(
         ok = bool((res or {}).get("ok"))
         return ToolResult(ok, "selected" if ok else "failed", verified=ok, side_effect=True, outcome_unknown=bool((res or {}).get("outcome_unknown")), data=dict(res or {}), error="" if ok else str((res or {}).get("error") or "select_failed"))
 
-    reg.register(ToolSpec("move_pointer", "Move Pilot's independent colored overlay pointer (never moves user OS mouse).", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"}}}, _h_move_pointer))
-    reg.register(ToolSpec("hover", "Hover Pilot's independent overlay pointer over coordinates.", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"}}}, _h_move_pointer))
-    reg.register(ToolSpec("click", "Independently left-click a target element via CDP / UIA / PostMessageW (never moves OS mouse).", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("click", a, t), side_effect=True, progress_label="正在点击"))
-    reg.register(ToolSpec("double_click", "Independently double-click a target element (never moves OS mouse).", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("double_click", a, t), side_effect=True, progress_label="正在双击"))
-    reg.register(ToolSpec("right_click", "Independently right-click a target element (never moves OS mouse).", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True, progress_label="正在右键"))
-    reg.register(ToolSpec("open_context_menu", "Open a context menu by independently right-clicking a target.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True))
-    reg.register(ToolSpec("scroll", "Independently scroll the active or targeted window up or down.", {"type": "object", "required": ["direction"], "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll, side_effect=True, progress_label="正在滚动"))
-    reg.register(ToolSpec("drag", "Attempt independent drag (only supported on registered isolated CDP sessions; never hijacks OS mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}}}, lambda _a, _t: ToolResult(False, "unsupported", error="当前独立指针后端不支持后台拖拽（绝不动系统鼠标）"), side_effect=True))
+    reg.register(ToolSpec("move_pointer", "Move Pilot's overlay pointer (never moves OS mouse).", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"}}}, _h_move_pointer))
+    reg.register(ToolSpec("hover", "Hover Pilot's overlay pointer over coordinates.", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"}}}, _h_move_pointer))
+    reg.register(ToolSpec("click_at", "Visually move Pilot pointer and click at exact screen coordinates [x, y] (yields immediately if user moves mouse).", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string", "enum": ["left", "right"]}, "double": {"type": "boolean"}, "label": {"type": "string"}}}, _h_click_at, side_effect=True, progress_label="正在点击"))
+    reg.register(ToolSpec("click", "Locate a visible text button/input/icon on screen and left-click it (visual-first).", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("click", a, t), side_effect=True, progress_label="正在点击"))
+    reg.register(ToolSpec("double_click", "Locate a visible target on screen and double-click it.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("double_click", a, t), side_effect=True, progress_label="正在双击"))
+    reg.register(ToolSpec("right_click", "Locate a visible target on screen and right-click it.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True, progress_label="正在右键"))
+    reg.register(ToolSpec("open_context_menu", "Open a context menu by right-clicking a target.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True))
+    reg.register(ToolSpec("scroll", "Scroll the active or targeted window up or down.", {"type": "object", "required": ["direction"], "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll, side_effect=True, progress_label="正在滚动"))
+    reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
+    reg.register(ToolSpec("drag", "Smoothly drag from [x0, y0] to [x1, y1] (yields & releases button immediately if user moves mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}}}, _h_drag, side_effect=True, progress_label="正在拖拽"))
+    def _h_clear_annotations(_args: Dict[str, Any], _token: Any) -> ToolResult:
+        if hasattr(screen_agent, "on_point"):
+            try:
+                screen_agent.on_point(0, 0, "idle", "", None)
+            except Exception:
+                pass
+        return ToolResult(True, "cleared", verified=True, data={"annotations_cleared": True})
+
     reg.register(ToolSpec("invoke_control", "Invoke a named UIA control directly in the background.", {"type": "object", "required": ["name"], "properties": {"hwnd": {"type": "integer"}, "name": {"type": "string"}}}, _h_invoke_control, side_effect=True))
     reg.register(ToolSpec("select_item", "Select a named list/file item via Explorer COM or UIA SelectionItemPattern.", {"type": "object", "required": ["name"], "properties": {"hwnd": {"type": "integer"}, "name": {"type": "string"}}}, _h_select_item, side_effect=True))
+    reg.register(ToolSpec("clear_annotations", "Clear Pilot overlay highlight boxes, numbered badges, and pointer captions.", {"type": "object", "properties": {}}, _h_clear_annotations))
 
     # ── 4. Text & Keyboard Actions ─────────────────────────────────────────
 
@@ -689,29 +896,91 @@ def build_default_tool_registry(
             },
         )
 
+    def _ensure_target_foreground_for_kbd(token: Any) -> None:
+        """If Pilot's own bar holds focus, return focus to bound target (or current foreground window in visual mode)
+        and briefly wait out post-Enter idle debounce so keyboard commands don't self-block."""
+        fg_now = get_foreground_focus_info().get("fg_hwnd", 0)
+        excl = set(exclude_hwnds_getter())
+        cur = getattr(screen_agent, "active_target", None)
+        if visual_mouse is not None and fg_now and fg_now not in excl:
+            _sync_target_from_hwnd(fg_now)
+            cur = getattr(screen_agent, "active_target", cur)
+        elif cur is not None and int(getattr(cur, "hwnd", 0)) and fg_now != int(cur.hwnd):
+            activate_window_hwnd(int(cur.hwnd), int(getattr(cur, "pid", 0)), token, timeout_s=1.2)
+        idle_fn = getattr(screen_agent, "is_user_idle", None)
+        if callable(idle_fn):
+            dl = time.monotonic() + 0.70
+            while time.monotonic() < dl and not idle_fn():
+                check(token)
+                token.wait(0.05)
+
     def _h_type_text(args: Dict[str, Any], token: Any) -> ToolResult:
         text = str(args["text"])
         as_draft = bool(args.get("as_draft", False))
         on_status("正在输入")
+        if visual_mouse is not None or not as_draft:
+            _ensure_target_foreground_for_kbd(token)
+        fg_before = get_foreground_focus_info()
+        # In Skydive-style visual mode, typing is an atomic action into the focused input/search box
+        # (never auto-sends Enter — so even `as_draft=true` safely types the draft without sending!).
+        if visual_mouse is not None and hasattr(screen_agent, "_current_target_snapshot"):
+            snap = screen_agent._current_target_snapshot(None)
+            if snap is None:
+                return ToolResult(False, "not_found", error="未找到当前焦点窗口，请先点击输入框或激活窗口")
+            ex_res = screen_agent.executor.type_text(
+                text,
+                target_snapshot=snap,
+                token=token,
+                gate=getattr(screen_agent, "gate", None),
+                authorize_keyboard=lambda s, sc: bool(screen_agent.authorize_keyboard_fn(token, s, sc)) if screen_agent.authorize_keyboard_fn else True,
+                is_draft=False,
+                allow_overwrite_selected=True,
+            )
+            fg_after = get_foreground_focus_info()
+            return ToolResult(
+                bool(ex_res.ok),
+                ("draft_typed" if as_draft else "typed") if ex_res.ok else (ex_res.reason or "type_failed"),
+                verified=bool(ex_res.ok),
+                side_effect=True,
+                data={"delivery": ex_res.delivery, "text": text, "as_draft": as_draft, "hwnd": snap.hwnd, "focus_hwnd": fg_after["focus_hwnd"]},
+                error="" if ex_res.ok else f"输入失败：{ex_res.reason}",
+            )
         out = screen_agent.run_command(
             ScreenCommand("draft_message" if as_draft else "type", text=text, raw=text),
             token,
             allow_control=True,
         )
+        fg_after = get_foreground_focus_info()
+        focus_drifted = (
+            out.delivery == "keyboard_sendinput"
+            and fg_before["fg_hwnd"] != 0
+            and (fg_after["fg_hwnd"] != fg_before["fg_hwnd"] or fg_after["focus_hwnd"] != fg_before["focus_hwnd"])
+        )
         if out.status == "draft_retained" and on_draft_preview is not None:
             on_draft_preview(text, out.message)
+        ok_typed = out.status in ("typed", "draft_filled_uia") and not focus_drifted
         return ToolResult(
-            out.status in ("typed", "draft_filled_uia"),
-            out.status,
-            verified=bool(out.verified),
+            ok_typed,
+            "focus_changed" if focus_drifted else out.status,
+            verified=bool(out.verified) and not focus_drifted,
             side_effect=True,
-            outcome_unknown=("unknown" in out.termination_reason),
-            data={"delivery": out.delivery, "message": out.message, "draft_retained": out.status == "draft_retained"},
-            error="" if out.status in ("typed", "draft_filled_uia") else out.message,
+            outcome_unknown=("unknown" in out.termination_reason) or focus_drifted,
+            data={
+                "delivery": out.delivery,
+                "message": out.message,
+                "draft_retained": out.status == "draft_retained",
+                "completed_text_recipient": {
+                    "hwnd": out.target_hwnd or fg_after["fg_hwnd"],
+                    "focus_hwnd": fg_after["focus_hwnd"],
+                },
+                "focus_changed": focus_drifted,
+            },
+            error=("输入期间前景焦点控件发生变化，已停止后续输入" if focus_drifted else ("" if ok_typed else out.message)),
         )
 
     def _h_hotkey(args: Dict[str, Any], token: Any) -> ToolResult:
         combo = str(args.get("combo") or args.get("key") or "")
+        _ensure_target_foreground_for_kbd(token)
         out = screen_agent.run_command(ScreenCommand("hotkey", text=combo, raw=combo), token, allow_control=True)
         return ToolResult(
             out.status == "hotkey",
@@ -729,7 +998,7 @@ def build_default_tool_registry(
 
     reg.register(ToolSpec("find_input_element", "Check whether the target window exposes a unique writable non-password input field via UIA.", {"type": "object", "properties": {"hwnd": {"type": "integer"}}}, _h_find_input, progress_label="正在寻找输入框"))
     reg.register(ToolSpec("inspect_text_field", "Check whether the unique writable input field is empty without reading sensitive passwords.", {"type": "object", "properties": {"hwnd": {"type": "integer"}}}, _h_find_input))
-    reg.register(ToolSpec("type_text", "Safely fill text into the target window's unique empty input (UIA first, no overwrite, no auto-send). Set as_draft=true for chat messages.", {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "as_draft": {"type": "boolean"}}}, _h_type_text, side_effect=True, progress_label="正在输入"))
+    reg.register(ToolSpec("type_text", "Type literal text into the currently focused input/search box (atomic: does NOT press Enter automatically). Set as_draft=true for chat messages.", {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "as_draft": {"type": "boolean"}}}, _h_type_text, side_effect=True, progress_label="正在输入"))
     reg.register(ToolSpec("press_key", "Send a single authorized key to the foreground target window.", {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}}, _h_hotkey, side_effect=True, sensitive=True))
     reg.register(ToolSpec("hotkey", "Send a keyboard shortcut (e.g. ctrl+f) to the foreground target window after authorization.", {"type": "object", "required": ["combo"], "properties": {"combo": {"type": "string"}}}, _h_hotkey, side_effect=True, sensitive=True))
     reg.register(ToolSpec("find_text", "Find text inside the active window via UIA TextPattern or OCR and point to it.", {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}, _h_find_text))

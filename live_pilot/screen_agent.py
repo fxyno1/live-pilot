@@ -1297,6 +1297,7 @@ class ScreenExecutor:
         authorize_keyboard: Optional[Callable[[WindowTargetSnapshot, str], bool]] = None,
         confirm_uia_fill: Optional[Callable[[WindowTargetSnapshot, str, str], bool]] = None,
         is_draft: bool = False,
+        allow_overwrite_selected: bool = False,
     ) -> ExecutionResult:
         eff_gate = gate or self.gate
         if token is not None:
@@ -1309,7 +1310,7 @@ class ScreenExecutor:
         snap = target_snapshot
         # 1. Try UIA safe ValuePattern.SetValue first (never steals focus, never overwrites, never sends Enter)
         uia_err = ""
-        if self.uia is not None:
+        if self.uia is not None and not allow_overwrite_selected:
             bkw = {"expected_class": snap.cls, "expected_exe": snap.exe_name} if isinstance(self.uia, ExplorerUiaWorker) else {}
             try:
                 u_info = self.uia.inspect_window(snap.hwnd, snap.pid, **bkw) or {}
@@ -1348,7 +1349,7 @@ class ScreenExecutor:
                 uia_err = "uia_value_target_not_found"
 
         # Chat relay drafts & non-empty/ambiguous boxes NEVER fall back to global keyboard SendInput!
-        if is_draft or uia_err in ("uia_target_not_empty", "uia_value_target_ambiguous"):
+        if is_draft or (not allow_overwrite_selected and uia_err in ("uia_target_not_empty", "uia_value_target_ambiguous")):
             return self._record(
                 "type",
                 ExecutionResult(False, False, False, "uia_set_value", f"draft_retained:{uia_err or 'uia_unavailable'}", snap.hwnd, snap.pid),
