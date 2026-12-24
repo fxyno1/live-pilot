@@ -53,6 +53,7 @@ CORE_TOOL_NAMES: Tuple[str, ...] = (
     "right_click",
     "drag",
     "scroll_at",
+    "draw_annotation",
     "clear_annotations",
     "type_text",
     "press_key",
@@ -246,9 +247,25 @@ def build_default_tool_registry(
     on_draft_preview: Optional[Callable[[str, str], None]] = None,
     extra_file_roots: Sequence[str] = (),
     visual_mouse: Optional[Any] = None,
+    on_draw: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_clear_annotations: Optional[Callable[[], None]] = None,
+    cloud_vision_getter: Optional[Callable[[], Any]] = None,
 ) -> ToolRegistry:
     """Register all 5 general desktop-control domains into a unified `ToolRegistry`."""
     reg = ToolRegistry()
+
+    def _locate_icon_norm_xy(desc: str, jpeg_bytes: bytes, token: Any) -> Tuple[Tuple[int, int], str]:
+        """Prefer active cloud VLM (`supports_vision=True`) for fast zero-VRAM icon grounding; fall back to local qwen3-vl."""
+        cli = cloud_vision_getter() if callable(cloud_vision_getter) else None
+        if cli is not None and bool(getattr(cli, "supports_vision", False)) and hasattr(cli, "locate_icon"):
+            try:
+                xy = cli.locate_icon(desc, jpeg_bytes, token)
+                return xy, "cloud_vlm"
+            except Exception as exc:
+                if type(exc).__name__ == "Cancelled":
+                    raise
+        xy_local = screen_agent.model.icon(desc, jpeg_bytes, token)
+        return xy_local, "local_vlm"
 
     def _active_hwnd() -> int:
         t = getattr(screen_agent, "active_target", None)
@@ -464,13 +481,13 @@ def build_default_tool_registry(
         on_status("正在看屏定位")
         fr = screen_agent.capture_fn()
         try:
-            nx, ny = screen_agent.model.icon(desc, fr.get_vlm_jpeg(max_edge=960), token)
+            (nx, ny), src = _locate_icon_norm_xy(desc, fr.get_vlm_jpeg(max_edge=960), token)
             px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
             py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
             bbox = [max(0, px - 32), max(0, py - 24), min(fr.width, px + 32), min(fr.height, py + 24)]
-            screen_agent.on_boxes([ScreenMatch(desc, tuple(bbox), (px, py), "vlm")], False)
+            screen_agent.on_boxes([ScreenMatch(desc, tuple(bbox), (px, py), src)], False)
             screen_agent.on_point(px, py, "hover", desc, tuple(bbox))
-            return ToolResult(True, "located", verified=True, data={"xy": [px, py], "bbox": bbox, "source": "vlm"})
+            return ToolResult(True, "located", verified=True, data={"xy": [px, py], "bbox": bbox, "source": src})
         except Exception as err:
             if type(err).__name__ == "Cancelled":
                 raise
@@ -794,10 +811,10 @@ def build_default_tool_registry(
                     data={"matches": [{"text": m.text, "xy": list(m.center_xy)} for m in loc_out.matches[:6]]},
                     error=f"找到多个「{target}」，请结合坐标调用 click_at 或向用户确认",
                 )
-            # 2. Fallback to vision model icon grounding when OCR doesn't see it (e.g. search box / icon!)
+            # 2. Fallback to vision model icon grounding (cloud VLM first, local qwen3-vl fallback)
             fr = screen_agent.capture_fn()
             try:
-                nx, ny = screen_agent.model.icon(target, fr.get_vlm_jpeg(max_edge=960), token)
+                (nx, ny), _src = _locate_icon_norm_xy(target, fr.get_vlm_jpeg(max_edge=960), token)
                 px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
                 py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
                 return _run_visual_click_xy(px, py, button=btn, double=dbl, label=target, token=token)
@@ -863,7 +880,67 @@ def build_default_tool_registry(
     reg.register(ToolSpec("scroll", "Scroll the active or targeted window up or down.", {"type": "object", "required": ["direction"], "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll, side_effect=True, progress_label="正在滚动"))
     reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
     reg.register(ToolSpec("drag", "Smoothly drag from [x0, y0] to [x1, y1] (yields & releases button immediately if user moves mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}}}, _h_drag, side_effect=True, progress_label="正在拖拽"))
+    def _h_draw_annotation(args: Dict[str, Any], token: Any) -> ToolResult:
+        from .drawing_annotations import DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_TTL_S, build_annotation_spec
+        kind = str(args.get("kind") or "ellipse").strip().lower()
+        target = str(args.get("target") or "").strip()
+        color = str(args.get("color") or DEFAULT_ANNOTATION_COLOR).strip()
+        width = float(args.get("width") or 4.0)
+        ttl_s = float(args.get("ttl_s") or DEFAULT_ANNOTATION_TTL_S)
+        label = str(args.get("label") or "").strip()
+        raw_pts = args.get("points")
+        bbox: Optional[Tuple[int, int, int, int]] = None
+
+        if all(args.get(k) is not None for k in ("x0", "y0", "x1", "y1")):
+            bbox = (int(args["x0"]), int(args["y0"]), int(args["x1"]), int(args["y1"]))
+        elif target:
+            on_status(f"正在圈出「{target[:12]}」")
+            loc_out = screen_agent.run_command(ScreenCommand("locate", target=target, raw=target), token, allow_control=False)
+            if loc_out.matches:
+                bbox = tuple(int(v) for v in loc_out.matches[0].bbox)
+            else:
+                fr = screen_agent.capture_fn()
+                try:
+                    (nx, ny), _src = _locate_icon_norm_xy(target, fr.get_vlm_jpeg(max_edge=960), token)
+                    px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
+                    py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
+                    bbox = (px - 56, py - 28, px + 56, py + 28)
+                except Exception as exc:
+                    if type(exc).__name__ == "Cancelled":
+                        raise
+                    return ToolResult(False, "not_found", error=f"屏幕上未找到「{target}」可圈选")
+        elif kind != "polyline":
+            return ToolResult(False, "invalid_args", error="请提供 target 文字或 x0,y0,x1,y1 坐标框（polyline 需提供 points）")
+
+        spec = build_annotation_spec(
+            kind=kind,
+            bbox=bbox,
+            points=raw_pts if isinstance(raw_pts, list) else None,
+            label=label,
+            color=color,
+            width=width,
+            ttl_s=ttl_s,
+        )
+        if not spec["points"]:
+            return ToolResult(False, "invalid_args", error="无法生成有效的标注路径，请检查坐标参数")
+        if on_draw is not None:
+            try:
+                on_draw(spec)
+            except Exception:
+                pass
+        return ToolResult(
+            True,
+            "drawn",
+            verified=True,
+            data={"kind": spec["kind"], "bbox": spec["bbox"], "points_count": len(spec["points"]), "color": spec["color"], "ttl_s": spec["ttl_s"]},
+        )
+
     def _h_clear_annotations(_args: Dict[str, Any], _token: Any) -> ToolResult:
+        if on_clear_annotations is not None:
+            try:
+                on_clear_annotations()
+            except Exception:
+                pass
         if hasattr(screen_agent, "on_point"):
             try:
                 screen_agent.on_point(0, 0, "idle", "", None)
@@ -871,9 +948,31 @@ def build_default_tool_registry(
                 pass
         return ToolResult(True, "cleared", verified=True, data={"annotations_cleared": True})
 
+    reg.register(ToolSpec(
+        "draw_annotation",
+        "Draw a Skydive-style animated coral-red hand-drawn circle/ellipse/rect/line/polyline/label on screen to highlight content. Auto-clears after 7s or on next user command.",
+        {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["ellipse", "circle", "rect", "line", "polyline", "label"]},
+                "target": {"type": "string"},
+                "x0": {"type": "integer"},
+                "y0": {"type": "integer"},
+                "x1": {"type": "integer"},
+                "y1": {"type": "integer"},
+                "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                "label": {"type": "string"},
+                "color": {"type": "string"},
+                "width": {"type": "number"},
+                "ttl_s": {"type": "number"},
+            },
+        },
+        _h_draw_annotation,
+        progress_label="正在圈出重点",
+    ))
     reg.register(ToolSpec("invoke_control", "Invoke a named UIA control directly in the background.", {"type": "object", "required": ["name"], "properties": {"hwnd": {"type": "integer"}, "name": {"type": "string"}}}, _h_invoke_control, side_effect=True))
     reg.register(ToolSpec("select_item", "Select a named list/file item via Explorer COM or UIA SelectionItemPattern.", {"type": "object", "required": ["name"], "properties": {"hwnd": {"type": "integer"}, "name": {"type": "string"}}}, _h_select_item, side_effect=True))
-    reg.register(ToolSpec("clear_annotations", "Clear Pilot overlay highlight boxes, numbered badges, and pointer captions.", {"type": "object", "properties": {}}, _h_clear_annotations))
+    reg.register(ToolSpec("clear_annotations", "Clear Pilot overlay highlight boxes, hand-drawn circles, numbered badges, and pointer captions.", {"type": "object", "properties": {}}, _h_clear_annotations))
 
     # ── 4. Text & Keyboard Actions ─────────────────────────────────────────
 

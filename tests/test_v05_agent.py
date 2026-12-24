@@ -430,15 +430,15 @@ class RouteBVisualMouseTests(unittest.TestCase):
         vm = Mock()
         reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm)
 
-        self.assertEqual(len(CORE_TOOL_NAMES), 24)
-        self.assertEqual(len(reg.to_ollama_tools(CORE_TOOL_NAMES)), 24)
+        self.assertEqual(len(CORE_TOOL_NAMES), 25)
+        self.assertEqual(len(reg.to_ollama_tools(CORE_TOOL_NAMES)), 25)
         # type_text schema has no submit_enter bundling!
         tt_props = reg.get("type_text").parameters["properties"]
         self.assertNotIn("submit_enter", tt_props)
 
         obs = reg.execute("observe_screen", {"include_ocr": True}, threading.Event())
         self.assertTrue(obs.ok)
-        self.assertEqual(obs.data["elements"], [{"text": "Address", "xy": [140, 50]}])
+        self.assertEqual(obs.data["elements"], [{"text": "Address", "xy": [140, 50], "bbox": [100, 40, 180, 60]}])
 
         with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 123, "focus_hwnd": 123}):
             tr = reg.execute("type_text", {"text": "Google Earth"}, threading.Event())
@@ -626,6 +626,220 @@ class CloudBrainAndSettingsTests(unittest.TestCase):
         tr2 = brain2.run_turn("严格模式观察", threading.Event())
         self.assertEqual(calls["obs"], 30)
         self.assertEqual(tr2.termination_reason, "duplicate_tool_call")
+
+    def test_session_logger_captures_full_turn_and_redacts_secrets(self):
+        import tempfile
+        from live_pilot.session_logger import SessionLogger
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td)
+            logger = SessionLogger(log_dir=log_dir, max_file_bytes=1024 * 1024)
+            logger.log("settings_change", {"api_key": "sk-1234567890abcdef", "note": "Bearer abcdefghijklmnop"})
+
+            idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+            sa = Mock()
+            sa.active_target = None
+            reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+            llm = Mock()
+            llm.model = "deepseek-chat"
+            llm.chat_with_tools.side_effect = [
+                ([{"id": "c1", "function": {"name": "search_apps", "arguments": {"query": "Edge"}}}], "", {"wall_ms": 120, "prompt_tokens": 50, "completion_tokens": 12}),
+                ([], "找到了 Edge。", {"wall_ms": 80, "prompt_tokens": 60, "completion_tokens": 8}),
+            ]
+            brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, event_logger=logger)
+            tr = brain.run_turn("帮我查一下 Edge", threading.Event(), asr_meta={"backend": "whisper", "elapsed_ms": 420.0})
+            self.assertEqual(tr.status, "completed")
+
+            events = logger.read_recent_events(limit=50)
+            kinds = [e["event"] for e in events]
+            for expected in ("settings_change", "user_input", "model_call", "tool_call", "turn_end"):
+                self.assertIn(expected, kinds)
+
+            raw_text = (logger.current_log_path()).read_text(encoding="utf-8")
+            self.assertNotIn("sk-1234567890abcdef", raw_text)
+            self.assertNotIn("abcdefghijklmnop", raw_text)
+            ui_ev = next(e for e in events if e["event"] == "user_input")
+            self.assertEqual(ui_ev["data"]["utterance"], "帮我查一下 Edge")
+            self.assertEqual(ui_ev["data"]["source"], "voice")
+            self.assertEqual(ui_ev["data"]["asr_meta"]["backend"], "whisper")
+            # All turn events share one turn_id
+            tids = {e["turn_id"] for e in events if e["event"] != "settings_change"}
+            self.assertEqual(len(tids), 1)
+
+    def test_empty_model_reply_never_reports_done_and_cloud_max_tokens_floor(self):
+        from unittest.mock import patch
+        from live_pilot.cloud_brain import OpenAICompatBrainClient
+
+        cli = OpenAICompatBrainClient(api_base="https://api.deepseek.com", api_key="sk-test", model="deepseek-flash")
+        captured = {}
+        def _fake_post(body, timeout_s):
+            captured.update(body)
+            return {"choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "thinking..."}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2048}}
+        with patch.object(cli, "_post_json", side_effect=_fake_post):
+            tcs, txt, meta = cli.chat_with_tools([{"role": "user", "content": "hi"}], [], threading.Event(), max_tokens=240)
+        self.assertGreaterEqual(captured["max_tokens"], 1024)
+        self.assertEqual(meta["finish_reason"], "length")
+        self.assertEqual(meta["reasoning_chars"], len("thinking..."))
+        self.assertEqual(tcs, [])
+        self.assertEqual(txt, "")
+
+        # AgentBrain must NEVER fabricate "已完成。" on empty response!
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        llm = Mock()
+        llm.model = "deepseek-flash"
+        llm.chat_with_tools.side_effect = [
+            ([], "", {"wall_ms": 100, "finish_reason": "length"}),
+            ([], "", {"wall_ms": 100, "finish_reason": "length"}),
+        ]
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm)
+        tr = brain.run_turn("帮我搜东西", threading.Event())
+        self.assertEqual(tr.status, "failed")
+        self.assertEqual(tr.termination_reason, "empty_model_response")
+        self.assertNotEqual(tr.final_message, "已完成。")
+
+    def test_parallel_tool_calls_keep_vision_msg_after_all_tool_responses(self):
+        from live_pilot.cloud_brain import _to_openai_messages
+        from live_pilot.screen_agent import ScreenFrame
+        from PIL import Image
+
+        # Direct sanitizer check: interleaved user image between tool_1 and tool_2 gets deferred!
+        raw_msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "function": {"name": "observe_screen", "arguments": {}}},
+                {"id": "c2", "function": {"name": "launch_application", "arguments": {"name": "Edge"}}},
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": '{"ok":true}'},
+            {"role": "user", "content": [{"type": "text", "text": "screenshot"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": '{"ok":true}'},
+        ]
+        fixed = _to_openai_messages(raw_msgs, supports_vision=True)
+        self.assertEqual([m["role"] for m in fixed], ["assistant", "tool", "tool", "user"])
+        self.assertEqual([m["tool_call_id"] for m in fixed[1:3]], ["c1", "c2"])
+
+        # End-to-end AgentBrain check with parallel observe_screen + second tool and supports_vision=True
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        reg.register(ToolSpec("observe_screen", "obs", {"type": "object", "properties": {}}, lambda _a, _t: ToolResult(True, "observed", verified=True)))
+        reg.register(ToolSpec("step_two", "s2", {"type": "object", "properties": {}}, lambda _a, _t: ToolResult(True, "done", verified=True)))
+        seen_msgs = []
+        llm = Mock()
+        llm.model = "deepseek-flash"
+        llm.supports_vision = True
+        def _llm(msgs, *_a, **_kw):
+            seen_msgs.append(list(msgs))
+            if len(seen_msgs) == 1:
+                return ([
+                    {"id": "a1", "function": {"name": "observe_screen", "arguments": {}}},
+                    {"id": "a2", "function": {"name": "step_two", "arguments": {}}},
+                ], "", {"wall_ms": 10})
+            return ([], "全部完成。", {"wall_ms": 10})
+        llm.chat_with_tools.side_effect = _llm
+        fake_fr = ScreenFrame(image=Image.new("RGB", (64, 64)), jpeg_bytes=b"x", vlm_jpeg_bytes=b"y", width=64, height=64)
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, capture_fn=lambda: fake_fr)
+        tr = brain.run_turn("并行测试", threading.Event())
+        self.assertEqual(tr.status, "completed")
+        roles_after_assistant = [m["role"] for m in seen_msgs[1][2:]]
+        # After [system, user("并行测试")]: assistant, tool(a1), tool(a2), user(image)
+        self.assertEqual(roles_after_assistant, ["assistant", "tool", "tool", "user"])
+
+    def test_thinking_mode_params_for_deepseek_and_fallback(self):
+        from unittest.mock import patch
+        from live_pilot.cloud_brain import OpenAICompatBrainClient
+
+        seen = []
+        def _cap(body, timeout_s):
+            seen.append(dict(body))
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}], "usage": {}}
+
+        cli_dis = OpenAICompatBrainClient(api_base="https://api.deepseek.com", api_key="k", model="deepseek-flash", thinking_mode="disabled")
+        with patch.object(cli_dis, "_post_json", side_effect=_cap):
+            cli_dis.chat_with_tools([{"role": "user", "content": "hi"}], [], threading.Event())
+        self.assertEqual(seen[-1]["thinking"], {"type": "disabled"})
+
+        cli_low = OpenAICompatBrainClient(api_base="https://api.deepseek.com", api_key="k", model="deepseek-flash", thinking_mode="low")
+        with patch.object(cli_low, "_post_json", side_effect=_cap):
+            cli_low.chat_with_tools([{"role": "user", "content": "hi"}], [], threading.Event())
+        self.assertEqual(seen[-1]["thinking"], {"type": "enabled"})
+        self.assertEqual(seen[-1]["reasoning_effort"], "low")
+
+        # Fallback strips thinking/reasoning_effort if gateway returns HTTP 400 unrecognized parameter
+        calls = [0]
+        def _reject_once(body, timeout_s):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("HTTP 400: unknown parameter 'reasoning_effort'")
+            self.assertNotIn("reasoning_effort", body)
+            self.assertNotIn("thinking", body)
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}], "usage": {}}
+        with patch.object(cli_low, "_post_json", side_effect=_reject_once):
+            cli_low.chat_with_tools([{"role": "user", "content": "hi"}], [], threading.Event())
+        self.assertEqual(calls[0], 2)
+
+    def test_draw_annotation_hand_drawn_ellipse_and_7s_ttl(self):
+        from live_pilot.drawing_annotations import DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_TTL_S
+
+        drawn = []
+        cleared = [0]
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        reg = build_default_tool_registry(
+            app_index=idx,
+            screen_agent=sa,
+            uia=Mock(),
+            grounder=Mock(),
+            recent_actions_getter=lambda: [],
+            on_draw=drawn.append,
+            on_clear_annotations=lambda: cleared.__setitem__(0, cleared[0] + 1),
+        )
+        res = reg.execute("draw_annotation", {"kind": "ellipse", "x0": 100, "y0": 200, "x1": 420, "y1": 280, "label": "地址"}, threading.Event())
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, "drawn")
+        self.assertEqual(len(drawn), 1)
+        spec = drawn[0]
+        self.assertEqual(spec["color"], DEFAULT_ANNOTATION_COLOR)
+        self.assertEqual(spec["ttl_s"], DEFAULT_ANNOTATION_TTL_S)  # 7.0s default!
+        self.assertGreater(len(spec["points"]), 30)
+
+        # clear_annotations invokes overlay callback
+        rc = reg.execute("clear_annotations", {}, threading.Event())
+        self.assertTrue(rc.ok)
+        self.assertEqual(cleared[0], 1)
+
+    def test_locate_icon_prefers_cloud_vlm_and_falls_back_local(self):
+        from unittest.mock import patch
+        from live_pilot.cloud_brain import OpenAICompatBrainClient
+        from live_pilot.screen_agent import ScreenFrame
+        from PIL import Image
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.capture_fn.return_value = ScreenFrame(image=Image.new("RGB", (1000, 1000)), jpeg_bytes=b"x", vlm_jpeg_bytes=b"y", width=1000, height=1000)
+        sa.model.icon.return_value = (120, 340)
+
+        cli = OpenAICompatBrainClient(api_base="https://api.deepseek.com", api_key="sk-test", model="deepseek-flash", vision_enabled=True)
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [], cloud_vision_getter=lambda: cli)
+
+        # 1. Cloud VLM succeeds -> local qwen3-vl is NOT called!
+        with patch.object(cli, "_post_json", return_value={"choices": [{"message": {"content": '{"found":true,"x":500,"y":200}'}}]}):
+            res_c = reg.execute("locate_icon", {"description": "新建标签页加号"}, threading.Event())
+        self.assertTrue(res_c.ok)
+        self.assertEqual(res_c.data["source"], "cloud_vlm")
+        self.assertEqual(res_c.data["xy"], [500, 200])
+        sa.model.icon.assert_not_called()
+
+        # 2. Cloud VLM fails -> seamlessly falls back to local qwen3-vl!
+        with patch.object(cli, "_post_json", side_effect=RuntimeError("timeout")):
+            res_l = reg.execute("locate_icon", {"description": "新建标签页加号"}, threading.Event())
+        self.assertTrue(res_l.ok)
+        self.assertEqual(res_l.data["source"], "local_vlm")
+        self.assertEqual(res_l.data["xy"], [120, 340])
 
 
 if __name__ == "__main__":

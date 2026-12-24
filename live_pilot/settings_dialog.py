@@ -24,6 +24,7 @@ from .cloud_brain import (
     list_local_ollama_models,
     save_settings,
 )
+from .session_logger import LOG_DIR, open_log_dir
 
 BG = "#0F172A"
 CARD_BG = "#162033"
@@ -68,6 +69,7 @@ class SettingsDialog:
         self.api_key_var = tk.StringVar(value="")
         self.vision_var = tk.BooleanVar(value=current.vision_enabled)
         self.anchor_var = tk.BooleanVar(value=current.restore_anchor)
+        self.thinking_var = tk.StringVar(value=current.thinking_mode or "low")
         self.note_var = tk.StringVar(value="选择预设一键填入，或填自定义 OpenAI 兼容接口")
         self.status_var = tk.StringVar(value=f"配置保存于：{SETTINGS_PATH}")
 
@@ -164,7 +166,18 @@ class SettingsDialog:
             variable=self.vision_var,
             bg=CARD_BG, fg=FG, selectcolor=INPUT_BG, activebackground=CARD_BG, activeforeground=FG,
             font=(FONT, 8), anchor="w", wraplength=wrap_w, justify="left",
-        ).pack(fill="x", padx=sp(10), pady=(sp(2), sp(8)))
+        ).pack(fill="x", padx=sp(10), pady=(sp(2), sp(4)))
+
+        # Thinking / reasoning effort selector
+        think_row = tk.Frame(self.cloud_frame, bg=CARD_BG)
+        think_row.pack(fill="x", padx=sp(12), pady=(sp(2), sp(10)))
+        tk.Label(think_row, text="思考强度", bg=CARD_BG, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(0, sp(8)))
+        for val, lbl in (("disabled", "关闭"), ("low", "低"), ("medium", "中"), ("high", "高"), ("default", "默认")):
+            tk.Radiobutton(
+                think_row, text=lbl, value=val, variable=self.thinking_var,
+                bg=CARD_BG, fg=FG, selectcolor=INPUT_BG, activebackground=CARD_BG, activeforeground=FG,
+                font=(FONT, 8, "bold"), cursor="hand2",
+            ).pack(side="left", padx=sp(4))
 
         # Common cursor option
         opts = tk.Frame(self.win, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
@@ -191,6 +204,12 @@ class SettingsDialog:
             font=(FONT, 9, "bold"), padx=sp(12), pady=sp(6), cursor="hand2",
         )
         self.test_btn.pack(side="left")
+
+        tk.Button(
+            btns, text="打开日志", command=lambda: open_log_dir(LOG_DIR),
+            bg=INPUT_BG, fg=MUTED, activebackground="#334155", relief="flat",
+            font=(FONT, 9), padx=sp(12), pady=sp(6), cursor="hand2",
+        ).pack(side="left", padx=(sp(8), 0))
 
         tk.Button(
             btns, text="保存并应用", command=self._save_and_close,
@@ -244,6 +263,7 @@ class SettingsDialog:
             cloud_model=self.cloud_model_var.get().strip(),
             vision_enabled=bool(self.vision_var.get()),
             restore_anchor=bool(self.anchor_var.get()),
+            thinking_mode=self.thinking_var.get() or "low",
         )
 
     def _test_conn(self) -> None:

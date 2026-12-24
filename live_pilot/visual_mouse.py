@@ -159,12 +159,14 @@ class SkydiveVisualMouseDriver:
         on_point: Optional[Callable[..., None]] = None,
         idle_wait_s: float = 0.75,
         restore_anchor: bool = True,
+        event_logger: Optional[Any] = None,
     ) -> None:
         self.gate = gate
         self.input_monitor = input_monitor
         self.on_point = on_point
         self.idle_wait_s = float(idle_wait_s)
         self.restore_anchor = bool(restore_anchor)
+        self.event_logger = event_logger
         self._lock = threading.Lock()
         self._last_overlay_xy: Optional[Tuple[int, int]] = None
         self.action_log: List[Dict[str, Any]] = []
@@ -180,22 +182,30 @@ class SkydiveVisualMouseDriver:
         return (sent, err)
 
     def _record(self, op: str, res: VisualMouseResult, flags: int = 0) -> VisualMouseResult:
+        entry = {
+            "ts_ms": round(time.perf_counter() * 1000.0, 1),
+            "op": op,
+            "status": res.status,
+            "ok": res.ok,
+            "xy": list(res.xy),
+            "target_hwnd": res.target_hwnd,
+            "flags": hex(flags),
+            "yielded": res.yielded,
+            "restored": res.restored,
+            "extra_info": hex(PILOT_INPUT_EXTRA_INFO),
+            "error": res.error[:100],
+        }
+        if res.extra and "anchor" in res.extra:
+            entry["anchor"] = res.extra["anchor"]
         with self._lock:
-            self.action_log.append({
-                "ts_ms": round(time.perf_counter() * 1000.0, 1),
-                "op": op,
-                "status": res.status,
-                "ok": res.ok,
-                "xy": list(res.xy),
-                "target_hwnd": res.target_hwnd,
-                "flags": hex(flags),
-                "yielded": res.yielded,
-                "restored": res.restored,
-                "extra_info": hex(PILOT_INPUT_EXTRA_INFO),
-                "error": res.error[:100],
-            })
+            self.action_log.append(entry)
             if len(self.action_log) > 100:
                 del self.action_log[:-100]
+        if self.event_logger is not None:
+            try:
+                self.event_logger.log("visual_mouse", entry)
+            except Exception:
+                pass
         return res
 
     def _physical_count(self) -> int:
@@ -540,9 +550,13 @@ def extract_ocr_elements_with_xy(
             if not xs0:
                 continue
             x0, y0, x1, y1 = min(xs0), min(ys0), max(xs1), max(ys1)
-        cx = int(origin_x) + int(round(((x0 + x1) * 0.5) * sx))
-        cy = int(origin_y) + int(round(((y0 + y1) * 0.5) * sy))
-        items.append({"text": txt[:48], "xy": [cx, cy]})
+        bx0 = int(origin_x) + int(round(x0 * sx))
+        by0 = int(origin_y) + int(round(y0 * sy))
+        bx1 = int(origin_x) + int(round(x1 * sx))
+        by1 = int(origin_y) + int(round(y1 * sy))
+        cx = (bx0 + bx1) // 2
+        cy = (by0 + by1) // 2
+        items.append({"text": txt[:48], "xy": [cx, cy], "bbox": [bx0, by0, bx1, by1]})
     # Sort top-to-bottom, left-to-right so top chrome / address bars / buttons come FIRST!
     items.sort(key=lambda it: (it["xy"][1] // 24, it["xy"][0]))
     return items[:limit]

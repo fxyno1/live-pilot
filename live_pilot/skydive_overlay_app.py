@@ -54,6 +54,7 @@ from .screen_agent import (
     get_primary_screen_size,
     parse_screen_command,
 )
+from .session_logger import SessionLogger
 from .settings_dialog import SettingsDialog
 from .task_controller import UnifiedInputSubmitter
 from .tool_registry import CORE_TOOL_NAMES, ToolRegistry, build_default_tool_registry
@@ -136,6 +137,7 @@ class SkydiveOverlayApp:
         self.uia = uia if uia is not None else ExplorerUiaWorker()
         self.app_index = AppIndex()
         self.asr_backend = asr_backend
+        self.session_logger = SessionLogger()
         self.settings: BrainSettings = load_settings()
         if brain_model != DEFAULT_BRAIN_MODEL:
             self.settings.provider = "ollama"
@@ -202,6 +204,7 @@ class SkydiveOverlayApp:
         self._cursor_expiry = 0.0
         self._click_ring_expiry = 0.0
         self._box_items: List[Tuple[List[int], float]] = []
+        self._annotations: List[Dict[str, Any]] = []
         self._caption_ids: List[int] = []
         self._caption_expiry = 0.0
 
@@ -237,6 +240,7 @@ class SkydiveOverlayApp:
                     input_monitor=self.input_monitor,
                     on_point=self._cb_point,
                     restore_anchor=self.settings.restore_anchor,
+                    event_logger=self.session_logger,
                 )
                 if self.use_visual_mouse
                 else None
@@ -251,6 +255,9 @@ class SkydiveOverlayApp:
                 on_status=lambda lbl: self._cb_caption(lbl, "thinking"),
                 on_draft_preview=lambda draft, reason: self._cb_caption(f"{reason}\n{draft[:120]}", "waiting"),
                 visual_mouse=self.visual_mouse_driver,
+                on_draw=self._cb_draw,
+                on_clear_annotations=self._cb_clear_annotations,
+                cloud_vision_getter=lambda: self.brain_client,
             )
             self.brain = AgentBrain(
                 registry=self.tool_registry,
@@ -263,7 +270,14 @@ class SkydiveOverlayApp:
                 on_warning=lambda msg: self._cb_caption(msg, "waiting"),
                 on_trace=self._on_brain_trace,
                 tool_subset=CORE_TOOL_NAMES,
+                event_logger=self.session_logger,
             )
+            self.session_logger.log("session_start", {
+                "settings": self.settings.redacted_summary(),
+                "screen": [self.screen_w, self.screen_h],
+                "dpi_scale": round(self.dpi_scale, 3),
+                "visual_mouse": self.use_visual_mouse,
+            })
 
         if start_esc_listener:
             self.listener.start()
@@ -303,6 +317,15 @@ class SkydiveOverlayApp:
         if tok is not None and tok.is_set():
             return
         self.ui_q.put(("caption", tok, (msg, st)))
+
+    def _cb_draw(self, spec: Dict[str, Any]) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None and tok.is_set():
+            return
+        self.ui_q.put(("draw", tok, spec))
+
+    def _cb_clear_annotations(self) -> None:
+        self.ui_q.put(("clear_annotations", None, None))
 
     def _build_bar(self) -> None:
         r = self.root
@@ -445,13 +468,88 @@ class SkydiveOverlayApp:
             if self.stop_btn.winfo_ismapped():
                 self.stop_btn.pack_forget()
 
+    def _clear_annotations(self) -> None:
+        for ann in self._annotations:
+            for cid in ann.get("canvas_ids") or ():
+                self.canvas.delete(cid)
+        self._annotations.clear()
+
     def clear_ink(self) -> None:
         self.canvas.delete("all")
         self._cursor_ids.clear()
         self._box_items.clear()
+        self._annotations.clear()
         self._caption_ids.clear()
         self._cursor_expiry = 0.0
         self._caption_expiry = 0.0
+
+    def _start_annotation(self, spec: Dict[str, Any], now: float) -> None:
+        pts = list(spec.get("points") or [])
+        if not pts:
+            return
+        ttl_s = float(spec.get("ttl_s") or 7.0)
+        anim_dur_s = float(spec.get("anim_dur_s") or 0.62)
+        ann = {
+            "kind": str(spec.get("kind") or "ellipse"),
+            "points": pts,
+            "color": str(spec.get("color") or "#F0543E"),
+            "width": float(spec.get("width") or 4.0) * max(1.0, min(1.6, self.dpi_scale * 0.85)),
+            "label": str(spec.get("label") or ""),
+            "start_ts": now,
+            "anim_dur_s": max(0.05, anim_dur_s),
+            "expiry_ts": now + ttl_s,
+            "canvas_ids": [],
+            "drawn_count": 0,
+            "label_drawn": False,
+        }
+        self._annotations.append(ann)
+        self._render_annotation_step(ann, now)
+
+    def _render_annotation_step(self, ann: Dict[str, Any], now: float) -> None:
+        pts = ann["points"]
+        if ann["kind"] == "label":
+            if not ann["label_drawn"] and ann["label"] and pts:
+                lx, ly = pts[0]
+                tid = self.canvas.create_text(lx, ly, text=ann["label"], fill="#FFFFFF", font=(FONT, 10, "bold"), anchor="nw")
+                bb = self.canvas.bbox(tid) or (lx, ly, lx + 80, ly + 22)
+                rid = self.canvas.create_rectangle(bb[0] - 8, bb[1] - 4, bb[2] + 8, bb[3] + 4, fill=ann["color"], outline="#FFFFFF", width=1)
+                self.canvas.tag_lower(rid, tid)
+                ann["canvas_ids"].extend([rid, tid])
+                ann["label_drawn"] = True
+            return
+        if len(pts) < 2:
+            return
+        prog = min(1.0, max(0.0, (now - ann["start_ts"]) / ann["anim_dur_s"]))
+        # Ease-out stroke progression matching Skydive's natural hand-drawn pacing
+        eased = 1.0 - (1.0 - prog) ** 2.2
+        target_n = max(2, int(round(2 + (len(pts) - 2) * eased)))
+        if target_n == ann["drawn_count"] and (prog < 1.0 or ann["label_drawn"] or not ann["label"]):
+            return
+        for cid in ann["canvas_ids"]:
+            self.canvas.delete(cid)
+        ann["canvas_ids"].clear()
+        flat: List[float] = []
+        for px, py in pts[:target_n]:
+            flat.extend((px, py))
+        lid = self.canvas.create_line(
+            *flat,
+            fill=ann["color"],
+            width=ann["width"],
+            capstyle=tk.ROUND,
+            joinstyle=tk.ROUND,
+            smooth=True,
+        )
+        ann["canvas_ids"].append(lid)
+        ann["drawn_count"] = target_n
+        if prog >= 1.0 and ann["label"]:
+            lx = min(p[0] for p in pts)
+            ly = max(16.0, min(p[1] for p in pts) - 28.0)
+            tid = self.canvas.create_text(lx, ly, text=ann["label"], fill="#FFFFFF", font=(FONT, 9, "bold"), anchor="nw")
+            bb = self.canvas.bbox(tid) or (lx, ly, lx + 80, ly + 20)
+            rid = self.canvas.create_rectangle(bb[0] - 7, bb[1] - 3, bb[2] + 7, bb[3] + 3, fill=ann["color"], outline="#FFFFFF", width=1)
+            self.canvas.tag_lower(rid, tid)
+            ann["canvas_ids"].extend([rid, tid])
+            ann["label_drawn"] = True
 
     def _draw_cursor_step(self) -> None:
         if self._cursor_expiry <= 0:
@@ -580,6 +678,10 @@ class SkydiveOverlayApp:
             elif kind == "boxes":
                 hits, numbered = payload
                 self._draw_boxes(hits, numbered)
+            elif kind == "draw":
+                self._start_annotation(payload, now)
+            elif kind == "clear_annotations":
+                self._clear_annotations()
             elif kind == "caption":
                 msg, st = payload
                 if st == "thinking":
@@ -622,6 +724,17 @@ class SkydiveOverlayApp:
                 else:
                     keep.append((ids, exp))
             self._box_items = keep
+
+        if self._annotations:
+            keep_ann = []
+            for ann in self._annotations:
+                if now >= ann["expiry_ts"]:
+                    for cid in ann["canvas_ids"]:
+                        self.canvas.delete(cid)
+                else:
+                    self._render_annotation_step(ann, now)
+                    keep_ann.append(ann)
+            self._annotations = keep_ann
 
         if self._caption_ids and now >= self._caption_expiry:
             for cid in self._caption_ids:
@@ -706,6 +819,8 @@ class SkydiveOverlayApp:
             return None
         token = self.gate.change()
         self._active_token = token
+        # Clear any previous hand-drawn circle/highlight annotations as soon as Pilot starts the next command!
+        self.ui_q.put(("clear_annotations", None, None))
         done_ev = threading.Event()
         self._task_done_events[id(token)] = done_ev
         self._set_working(True, "thinking")
@@ -821,6 +936,7 @@ class SkydiveOverlayApp:
                         termination_reason=f"exception:{type(err).__name__}",
                     ),
                 )
+                self.session_logger.log("error", {"utterance": raw, "error": f"{type(err).__name__}: {err}"})
                 self._cb_caption(f"已停：{err}", "failed")
         finally:
             self.ui_q.put(("done", token, None))
@@ -905,6 +1021,7 @@ class SkydiveOverlayApp:
             self.root.after(0, _reset)
 
     def freeze(self, _reason: str = "") -> None:
+        self.session_logger.log("emergency_stop", {"reason": _reason or "manual"})
         self.gate.change(freeze=True)
         self._active_token = None
         self.submitter.release_pilot_held_inputs()
@@ -923,6 +1040,7 @@ class SkydiveOverlayApp:
         self.ui_q.put(("frozen", None, None))
 
     def resume(self) -> None:
+        self.session_logger.log("resume", {})
         self.gate.resume()
         self._set_working(False, "idle")
         self._show_caption("已恢复 · 等待新指令", "idle")
@@ -931,6 +1049,7 @@ class SkydiveOverlayApp:
         SettingsDialog(self.root, self.settings, on_save=self.apply_settings)
 
     def apply_settings(self, new_settings: BrainSettings) -> None:
+        self.session_logger.log("settings_change", new_settings.redacted_summary())
         old_client = self.brain_client
         self.settings = new_settings
         self.brain_model = new_settings.active_model
@@ -964,6 +1083,7 @@ class SkydiveOverlayApp:
         if self.closing:
             return
         self.closing = True
+        self.session_logger.log("session_end", {"written_events": self.session_logger.written_count})
         self.gate.change(freeze=True)
         self._active_token = None
         if self.mic_stop is not None:
