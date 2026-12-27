@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from .app_index import AppIndex, get_foreground_focus_info
 from .assistant_local import Cancelled, ModelSocket, StreamGuard, check
 from .desktop_state import DesktopStateTracker, get_window_title_fast
+from .loop_guard import VisualLoopGuard, has_explicit_repeat_intent
 from .tool_registry import ToolRegistry, ToolResult
 from .visual_targets import (
     annotate_click_crosshair_jpeg,
@@ -969,6 +970,9 @@ class AgentBrain:
         scroll_boundary_dir = ""
         scroll_boundary_hits = 0
         scroll_explicit_multi = bool(re.search(r"(?:一直|持续|连续|滚到底|滑到底|翻\s*\d+\s*页|多翻几页)", utterance))
+        loop_guard = VisualLoopGuard(explicit_repeat_intent=has_explicit_repeat_intent(utterance))
+        if self.state_tracker.last_observed is not None:
+            loop_guard.register_observation(self.state_tracker.last_observed)
         max_calls = self.base_max_calls
         deadline = time.monotonic() + self.max_wall_s
         text_guard = StreamGuard()
@@ -1205,6 +1209,7 @@ class AgentBrain:
                 batch_click_xy: Optional[Tuple[int, int]] = None
                 batch_last_click_xy: Optional[Tuple[int, int]] = None
                 batch_click_is_intentional_repeat = False
+                batch_loop_actions: List[Tuple[int, str, str]] = []
                 batch_switched_context = False
                 batch_pre_click_ocr_sig: Tuple[str, ...] = ()
                 for tc_idx, tc in enumerate(executed_tcs):
@@ -1337,27 +1342,10 @@ class AgentBrain:
                                 repeat_warning = f"警告：操作 {t_name} 已重复 {prev_count + 1} 次（超过 {self.max_repeat_warn} 次），如需中止可双击 Esc。"
                         if not repeat_warning and not is_observe_tool:
                             b_sig = _bucketed_sig(t_name, t_args)
-                            is_cycle_tool = t_name in ("click_at", "click_and_type", "click", "locate_icon")
-                            if is_cycle_tool:
-                                call_seq.append(b_sig)
-                                if (
-                                    len(call_seq) >= 4
-                                    and call_seq[-1] == call_seq[-3]
-                                    and call_seq[-2] == call_seq[-4]
-                                    and call_seq[-1] != call_seq[-2]
-                                    and not bool(trace.stage_diag.get("post_submit_auto_changed"))
-                                ):
-                                    recent_visual_changes = sum(
-                                        1 for s in trace.steps[-4:]
-                                        if s.get("visual_change") or (s.get("ok") and s.get("verified") and s.get("tool") == "wait_for_change" and s.get("status") in ("changed", "title_changed"))
-                                    )
-                                    if recent_visual_changes == 0:
-                                        trace.status = "limit"
-                                        trace.termination_reason = "action_cycle"
-                                        trace.final_message = f"检测到无进展往复操作（{_summarize_progress(trace)}），已停止并等待新的指示。"
-                                        return self._finalize(trace, utterance, t0)
-                            elif len(call_seq) >= 4 and call_seq[-1] == call_seq[-3] and call_seq[-2] == call_seq[-4] and prev_count >= self.max_repeat_warn:
+                            if len(call_seq) >= 4 and call_seq[-1] == call_seq[-3] and call_seq[-2] == call_seq[-4] and prev_count >= self.max_repeat_warn:
                                 repeat_warning = f"警告：检测到往复循环（{t_name}），如需中止可双击 Esc。"
+                            elif t_name not in ("click_at", "click_and_type", "click", "locate_icon"):
+                                call_seq.append(b_sig)
                         if repeat_warning:
                             trace.warnings.append(repeat_warning)
                             self._emit_log("warning", {"step": step_i, "tool": t_name, "message": repeat_warning})
@@ -1542,6 +1530,77 @@ class AgentBrain:
                         batch_click_is_intentional_repeat = False
                     elif t_name in ("double_click", "scroll_at") or (t_name == "click_at" and bool(t_args.get("double", False))):
                         batch_click_is_intentional_repeat = True
+
+                    # Graph-theoretic visual state-action loop guard (catches 1/2/3/N-step cycles,
+                    # state-flipping A<->B loops even with huge single-step visual diffs, and periodic repeats).
+                    loop_from_state = loop_guard.current_state_id
+                    loop_action_key = ""
+                    loop_action_desc = ""
+                    if point_error is None and not self.strict_guards:
+                        if self.state_tracker.last_observed is not None:
+                            loop_from_state, _ = loop_guard.register_observation(self.state_tracker.last_observed)
+                        ld = loop_guard.check_before_action(
+                            loop_from_state,
+                            t_name,
+                            exec_args,
+                            summarize_progress_fn=lambda: _summarize_progress(trace),
+                        )
+                        loop_action_key = ld.action_key
+                        loop_action_desc = ld.desc
+                        if ld.decision == "stop":
+                            trace.steps.append({
+                                "step": step_i, "command_id": cmd_id, "tool": t_name,
+                                "args": {k: (v[:80] if isinstance(v, str) else v) for k, v in t_args.items()},
+                                "ok": False, "status": ld.reason, "verified": False,
+                                "outcome_unknown": False, "atomic_actions_count": 0,
+                                "llm_ms": meta.get("wall_ms", 0), "exec_ms": 0.0,
+                                "error": ld.reason,
+                            })
+                            self._emit_log("tool_call", {
+                                "step": step_i, "command_id": cmd_id, "tool": t_name,
+                                "args": {k: (v[:80] if isinstance(v, str) else v) for k, v in t_args.items()},
+                                "ok": False, "status": ld.reason, "verified": False,
+                                "atomic_actions_count": 0, "llm_ms": meta.get("wall_ms", 0),
+                                "exec_ms": 0.0, "error": ld.reason, "warning": ld.cycle_kind,
+                            })
+                            trace.status = "limit" if ld.reason == "action_cycle" else "stopped"
+                            trace.termination_reason = ld.reason
+                            trace.final_message = ld.message
+                            return self._finalize(trace, utterance, t0)
+                        if ld.decision == "intercept":
+                            inter_payload = {
+                                "ok": False,
+                                "status": "loop_prevented",
+                                "verified": False,
+                                "blocked_loop": True,
+                                "cycle_kind": ld.cycle_kind,
+                                "forbidden_zones": loop_guard.forbidden_zones,
+                                "error": ld.message,
+                                "command_id": cmd_id,
+                                "state_revision": self.state_tracker.state_revision,
+                            }
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": str(tc.get("id") or ""),
+                                "content": json.dumps(inter_payload, ensure_ascii=False)[:1400],
+                            })
+                            trace.steps.append({
+                                "step": step_i, "command_id": cmd_id, "tool": t_name,
+                                "args": {k: (v[:80] if isinstance(v, str) else v) for k, v in t_args.items()},
+                                "ok": False, "status": "loop_prevented", "verified": False,
+                                "outcome_unknown": False, "atomic_actions_count": 0,
+                                "llm_ms": meta.get("wall_ms", 0), "exec_ms": 0.0,
+                                "error": ld.reason,
+                            })
+                            self._emit_log("tool_call", {
+                                "step": step_i, "command_id": cmd_id, "tool": t_name,
+                                "args": {k: (v[:80] if isinstance(v, str) else v) for k, v in t_args.items()},
+                                "ok": False, "status": "loop_prevented", "verified": False,
+                                "atomic_actions_count": 0, "llm_ms": meta.get("wall_ms", 0),
+                                "exec_ms": 0.0, "error": ld.reason, "warning": ld.cycle_kind,
+                            })
+                            batch_aborted_reason = "loop_prevented"
+                            continue
 
                     t_exec = time.perf_counter()
                     res: ToolResult = point_error or self.registry.execute(t_name, exec_args, token)
@@ -1775,6 +1834,8 @@ class AgentBrain:
                                     batch_last_click_xy = (int(t_args["x"]), int(t_args["y"]))
                                     if not batch_click_is_intentional_repeat:
                                         batch_click_xy = batch_last_click_xy
+                                if loop_action_key:
+                                    batch_loop_actions.append((loop_from_state, loop_action_key, loop_action_desc))
                                 if t_name in ("activate_window", "launch_application", "switch_window"):
                                     click_fail_clusters.clear()
                                 elif t_name in ("locate_icon", "locate_element"):
@@ -1812,6 +1873,8 @@ class AgentBrain:
                                 b64 = base64.b64encode(jpg).decode("ascii")
                                 mid_jpg = getattr(cached, "transition_mid_jpeg", b"") if (t_name == "wait_for_change" and cached is not None) else b""
                                 hint_txt = frame_hint(cached) if cached is not None and cached.vlm_jpeg_bytes else ""
+                                forb_s = loop_guard.forbidden_summary()
+                                forb_note = f" [本轮已证实回环禁区（勿再重复）：{forb_s}]" if forb_s else ""
                                 if mid_jpg:
                                     b64_mid = base64.b64encode(mid_jpg).decode("ascii")
                                     vision_parts = [
@@ -1820,7 +1883,7 @@ class AgentBrain:
                                             "text": (
                                                 f"这是当前屏幕截图（frame_id={fid}, state_revision={srev}, 原分辨率 {fw}x{fh}；"
                                                 f"附 2 张帧：第 1 张为过渡中 640p 关键帧，第 2 张为最新 960p 稳定帧，"
-                                                f"所有 target_ref 与 space=image 仅对应最后一张最新帧）。{hint_txt}"
+                                                f"所有 target_ref 与 space=image 仅对应最后一张最新帧）。{forb_note}{hint_txt}"
                                             ),
                                         },
                                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_mid}"}},
@@ -1828,7 +1891,7 @@ class AgentBrain:
                                     ]
                                 else:
                                     vision_parts = [
-                                        {"type": "text", "text": f"这是当前屏幕截图（frame_id={fid}, state_revision={srev}, 原分辨率 {fw}x{fh}）。{hint_txt}"},
+                                        {"type": "text", "text": f"这是当前屏幕截图（frame_id={fid}, state_revision={srev}, 原分辨率 {fw}x{fh}）。{forb_note}{hint_txt}"},
                                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                                     ]
                                 pending_vision_msgs = [{"role": "user", "content": vision_parts}]
@@ -1958,6 +2021,17 @@ class AgentBrain:
                                 if mid_jpg:
                                     post_rec.transition_mid_jpeg = mid_jpg
                         auto_ms = round((time.perf_counter() - t_auto) * 1000.0, 1)
+                        loop_to_state, loop_revisited = loop_guard.register_observation(post_rec)
+                        for _l_from, _l_key, _l_desc in batch_loop_actions:
+                            loop_guard.record_transition(
+                                step=step_i,
+                                from_state_id=_l_from,
+                                action_key=_l_key,
+                                desc=_l_desc,
+                                to_state_id=loop_to_state,
+                                had_visual_change=bool(post_info.get("screen_changed")),
+                            )
+                        batch_loop_actions.clear()
                         self._emit_log("auto_observe", {
                             "step": step_i,
                             "trigger": "input_nack" if batch_had_input_nack else batch_last_visual_action,
@@ -1965,6 +2039,8 @@ class AgentBrain:
                             "inline_waited_ms": inline_waited_ms,
                             "stable": frame_stable,
                             "transition_frames": 2 if mid_jpg else 1,
+                            "visual_state_id": loop_to_state,
+                            "visual_state_revisited": loop_revisited,
                             **post_info,
                         })
                         last_frame_stable = bool(frame_stable)
@@ -2054,6 +2130,11 @@ class AgentBrain:
                             change_hint = change_hint + same_click_hint
                         if scroll_nudge:
                             change_hint = change_hint + scroll_nudge
+                        if loop_revisited:
+                            change_hint = change_hint + "（注意：画面已回到本轮先前见过的界面状态；若先前在该界面尝试过的操作未达目标，请直接换用其他区域或策略，勿重复同一位置）"
+                        forb_summary = loop_guard.forbidden_summary()
+                        if forb_summary:
+                            change_hint = change_hint + f" [本轮已证实回环禁区（严禁再试）：{forb_summary}]"
                         ocr_block = "\n" + frame_hint(post_rec)
                         abort_note = f"（前序动作被中止：{batch_aborted_reason}，请重新核实目标后再操作）" if batch_aborted_reason else ""
                         stable_note = (
@@ -2102,6 +2183,22 @@ class AgentBrain:
                         raise
                     except Exception:
                         pass
+
+                if batch_loop_actions:
+                    _cur_obs = self.state_tracker.last_observed
+                    _to_st, _ = loop_guard.register_observation(_cur_obs) if _cur_obs is not None else (-1, False)
+                    for _l_from, _l_key, _l_desc in batch_loop_actions:
+                        loop_guard.record_transition(
+                            step=step_i,
+                            from_state_id=_l_from,
+                            action_key=_l_key,
+                            desc=_l_desc,
+                            to_state_id=_to_st,
+                            had_visual_change=(_to_st >= 0 and _l_from >= 0 and _to_st != _l_from),
+                        )
+                    batch_loop_actions.clear()
+                elif not need_post_frame and self.state_tracker.last_observed is not None:
+                    loop_guard.register_observation(self.state_tracker.last_observed)
 
                 if pending_vision_msgs:
                     messages.extend(pending_vision_msgs)

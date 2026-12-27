@@ -208,7 +208,7 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
             if st_code == "intercepted_for_recovery":
                 intercepted_count += 1
                 recovery_events_count += 1
-            elif st_code == "skipped_no_new_evidence":
+            elif st_code in ("skipped_no_new_evidence", "loop_prevented"):
                 intercepted_count += 1
             ems = float(data.get("exec_ms") or 0.0)
             st["ms"] += ems

@@ -998,5 +998,202 @@ class TestMiniSkydiveUpgradesV064(unittest.TestCase):
             app2.shutdown.assert_not_called()
 
 
+class TestVisualLoopGuardV065(unittest.TestCase):
+    def _mk_frame(self, rgb, size=(640, 400)):
+        from live_pilot.visual_targets import encode_jpeg_resized
+        im = Image.new("RGB", size, rgb)
+        return ScreenFrame(image=im, jpeg_bytes=encode_jpeg_resized(im, max_edge=640, quality=70))
+
+    def _run_brain_with_frames(self, utterance, frame_seq, llm_steps, *, supports_vision=True):
+        tracker = DesktopStateTracker()
+        self.addCleanup(tracker.close)
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa, vm = Mock(), Mock(independent=True)
+        sa.active_target = None
+        vm.click_at.side_effect = lambda x, y, *a, **kw: Mock(
+            ok=True, status="posted_unverified", xy=(x, y), target_hwnd=100,
+            yielded=False, partial=False, error="", extra={},
+        )
+        reg = build_default_tool_registry(
+            app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(),
+            recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker,
+        )
+        it = iter(frame_seq)
+        last = [frame_seq[0]]
+
+        def _cap():
+            try:
+                last[0] = next(it)
+            except StopIteration:
+                pass
+            return last[0]
+
+        seen_msgs = []
+        step_iter = iter(llm_steps)
+
+        def _chat(msgs, tools, tok, **kw):
+            seen_msgs.append(list(msgs))
+            return next(step_iter)
+
+        llm = Mock(model="mock-vlm", supports_vision=supports_vision)
+        llm.chat_with_tools.side_effect = _chat
+        brain = AgentBrain(
+            registry=reg, app_index=idx, llm_client=llm, state_tracker=tracker,
+            capture_fn=_cap, auto_observe_after_action=True, attach_initial_frame=True,
+            enable_inline_wait=False, strict_guards=False,
+        )
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="Google Maps"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="Google Maps"), \
+             patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+            tr = brain.run_turn(utterance, threading.Event())
+        return tr, vm, seen_msgs
+
+    def test_state_flip_ab_cycle_with_huge_visual_diff_intercepts_and_recovers_or_stops(self):
+        # Exact reproduction of real Google Maps failure:
+        # S0 (map) -> click right-bottom (2398,1431) -> S1 (street view, 100% pixel diff!)
+        # -> click close (2508,236) -> back to S0 (map) -> model tries (2401,1441) again!
+        fr_map = self._mk_frame((235, 240, 230), size=(2560, 1528))
+        fr_wrong = self._mk_frame((18, 22, 32), size=(2560, 1528))
+        fr_sat = self._mk_frame((30, 95, 45), size=(2560, 1528))
+
+        # Case 1A: First loop attempt is intercepted BEFORE click fires; model pivots to bottom-left and succeeds!
+        tr_ok, vm_ok, seen_ok = self._run_brain_with_frames(
+            "换卫星图",
+            [fr_map, fr_wrong, fr_map, fr_sat],
+            [
+                ([{"id": "c1", "function": {"name": "click_at", "arguments": {"x": 2398, "y": 1431, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                ([{"id": "c2", "function": {"name": "click_at", "arguments": {"x": 2508, "y": 236, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                # Attempt to re-click right-bottom (10px jitter -> same 40px cluster!) -> MUST be intercepted before clicking!
+                ([{"id": "c3", "function": {"name": "click_at", "arguments": {"x": 2401, "y": 1441, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                # Model pivots to bottom-left Layers icon -> allowed and completes!
+                ([{"id": "c4", "function": {"name": "click_at", "arguments": {"x": 90, "y": 1430, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                ([], "已切换到卫星图。", {"wall_ms": 1.0}),
+            ],
+        )
+        self.assertEqual(tr_ok.status, "completed")
+        self.assertEqual(tr_ok.steps[2]["status"], "loop_prevented")
+        # Physical/virtual click was called only 3 times (c1, c2, c4), NEVER for intercepted c3!
+        self.assertEqual(vm_ok.click_at.call_count, 3)
+        # Model received clear pivot instruction in tool result
+        self.assertTrue(any("loop_prevented" in str(m.get("content", "")) for m in seen_ok[3]))
+
+        # Case 1B: Stubborn model repeats the forbidden zone a 2nd time -> hard stop `visual_state_cycle`!
+        tr_stop, vm_stop, _ = self._run_brain_with_frames(
+            "换卫星图",
+            [fr_map, fr_wrong, fr_map, fr_wrong],
+            [
+                ([{"id": "c1", "function": {"name": "click_at", "arguments": {"x": 2398, "y": 1431, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                ([{"id": "c2", "function": {"name": "click_at", "arguments": {"x": 2508, "y": 236, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                ([{"id": "c3", "function": {"name": "click_at", "arguments": {"x": 2401, "y": 1441, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+                ([{"id": "c4", "function": {"name": "click_at", "arguments": {"x": 2405, "y": 1435, "space": "desktop"}}}], "", {"wall_ms": 1.0}),
+            ],
+        )
+        self.assertEqual(tr_stop.status, "stopped")
+        self.assertEqual(tr_stop.termination_reason, "visual_state_cycle")
+        self.assertEqual(vm_stop.click_at.call_count, 2)
+
+    def test_unit_loop_guard_handles_1step_toggle_3step_cycle_hotkey_dynamic_video_and_no_false_positives(self):
+        from live_pilot.desktop_state import CachedFrameRecord, _image_to_grid_gray
+        from live_pilot.loop_guard import VisualLoopGuard, has_explicit_repeat_intent
+
+        def _rec(fid, rgb, hwnd=100, title="App"):
+            im = Image.new("RGB", (320, 200), rgb)
+            return CachedFrameRecord(
+                frame_id=fid, state_revision=fid, captured_monotonic_ms=float(fid),
+                fg_hwnd=hwnd, focus_hwnd=hwnd, fg_title=title, width=320, height=200,
+                grid_gray=_image_to_grid_gray(im),
+            )
+
+        # 1. 1-step toggle cycle: S0 -> click A -> S1 -> click A -> S0 -> click A (intercepted!)
+        g1 = VisualLoopGuard()
+        s0, _ = g1.register_observation(_rec(1, (240, 240, 240)))
+        d1 = g1.check_before_action(s0, "click_at", {"x": 500, "y": 500})
+        self.assertEqual(d1.decision, "allow")
+        s1, _ = g1.register_observation(_rec(2, (20, 20, 20)))
+        g1.record_transition(step=1, from_state_id=s0, action_key=d1.action_key, desc=d1.desc, to_state_id=s1, had_visual_change=True)
+        d2 = g1.check_before_action(s1, "click_at", {"x": 504, "y": 498})
+        self.assertEqual(d2.decision, "allow")
+        s_back, rev = g1.register_observation(_rec(3, (240, 240, 240)))
+        self.assertEqual(s_back, s0)
+        self.assertTrue(rev)
+        g1.record_transition(step=2, from_state_id=s1, action_key=d2.action_key, desc=d2.desc, to_state_id=s_back, had_visual_change=True)
+        d3 = g1.check_before_action(s_back, "click_at", {"x": 502, "y": 501})
+        self.assertEqual(d3.decision, "intercept")
+        self.assertEqual(d3.reason, "visual_state_cycle")
+
+        # 2. 3-step cycle: S0 -A-> S1 -B-> S2 -C-> S0 -> A (intercepted!)
+        g3 = VisualLoopGuard()
+        st0, _ = g3.register_observation(_rec(1, (10, 10, 10)))
+        for idx, (xy, col) in enumerate([((100, 100), (200, 10, 10)), ((200, 200), (10, 200, 10)), ((300, 300), (10, 10, 10))], 1):
+            cur = g3.current_state_id
+            dec = g3.check_before_action(cur, "click_at", {"x": xy[0], "y": xy[1]})
+            self.assertEqual(dec.decision, "allow")
+            nxt, _ = g3.register_observation(_rec(idx + 1, col))
+            g3.record_transition(step=idx, from_state_id=cur, action_key=dec.action_key, desc=dec.desc, to_state_id=nxt, had_visual_change=True)
+        self.assertEqual(g3.current_state_id, st0)
+        dec_loop3 = g3.check_before_action(st0, "click_at", {"x": 105, "y": 98})
+        self.assertEqual(dec_loop3.decision, "intercept")
+
+        # 3. Hotkey cycle (ctrl+tab toggling S0 <-> S1)
+        gh = VisualLoopGuard()
+        h0, _ = gh.register_observation(_rec(1, (30, 30, 200)))
+        dh1 = gh.check_before_action(h0, "hotkey", {"combo": "ctrl+tab"})
+        h1, _ = gh.register_observation(_rec(2, (200, 30, 30)))
+        gh.record_transition(step=1, from_state_id=h0, action_key=dh1.action_key, desc=dh1.desc, to_state_id=h1, had_visual_change=True)
+        dh2 = gh.check_before_action(h1, "hotkey", {"combo": "ctrl+tab"})
+        h_back, _ = gh.register_observation(_rec(3, (30, 30, 200)))
+        gh.record_transition(step=2, from_state_id=h1, action_key=dh2.action_key, desc=dh2.desc, to_state_id=h_back, had_visual_change=True)
+        self.assertEqual(gh.check_before_action(h_back, "hotkey", {"combo": "ctrl+tab"}).decision, "intercept")
+
+        # 4. Dynamic video background (every frame distinct, never revisits same visual state):
+        # Periodic fallback catches A -> B -> A -> B -> [A] on clean re-entry, then stops on repeat!
+        gd = VisualLoopGuard()
+        colors = [(i * 35 % 250, i * 60 % 250, i * 85 % 250) for i in range(1, 10)]
+        gd.register_observation(_rec(1, colors[0]))
+        for step_idx, xy in enumerate([(100, 100), (500, 500), (104, 98), (505, 497)], 1):
+            cur = gd.current_state_id
+            d = gd.check_before_action(cur, "click_at", {"x": xy[0], "y": xy[1]})
+            self.assertEqual(d.decision, "allow")
+            nxt, _ = gd.register_observation(_rec(step_idx + 1, colors[step_idx]))
+            gd.record_transition(step=step_idx, from_state_id=cur, action_key=d.action_key, desc=d.desc, to_state_id=nxt, had_visual_change=True)
+        d_p1 = gd.check_before_action(gd.current_state_id, "click_at", {"x": 102, "y": 101})
+        self.assertEqual(d_p1.decision, "intercept")
+        self.assertEqual(d_p1.reason, "action_period_cycle")
+        d_p2 = gd.check_before_action(gd.current_state_id, "click_at", {"x": 102, "y": 101})
+        self.assertEqual(d_p2.decision, "stop")
+        self.assertEqual(d_p2.reason, "action_period_cycle")
+
+        # 5. ZERO false positives: legitimate repeated zoom-in clicks (+) across distinct states S0->S1->...->S6
+        gz = VisualLoopGuard()
+        gz.register_observation(_rec(1, (10, 10, 10)))
+        for k in range(1, 7):
+            cur = gz.current_state_id
+            dz = gz.check_before_action(cur, "click_at", {"x": 900, "y": 700})
+            self.assertEqual(dz.decision, "allow")
+            nxt, _ = gz.register_observation(_rec(k + 1, (k * 38, k * 38, k * 38)))
+            gz.record_transition(step=k, from_state_id=cur, action_key=dz.action_key, desc=dz.desc, to_state_id=nxt, had_visual_change=True)
+
+        # 6. ZERO false positives: revisiting S0 and taking a DIFFERENT action is allowed
+        d_new = g1.check_before_action(s0, "click_at", {"x": 80, "y": 180})
+        self.assertEqual(d_new.decision, "allow")
+
+        # 7. Explicit repeat intent ("来回切换2次") relaxes threshold
+        self.assertTrue(has_explicit_repeat_intent("帮我来回切换2次看看效果"))
+        self.assertFalse(has_explicit_repeat_intent("换卫星图"))
+        gr = VisualLoopGuard(explicit_repeat_intent=True)
+        rs0, _ = gr.register_observation(_rec(1, (240, 240, 240)))
+        for k in range(1, 4):
+            d_a = gr.check_before_action(rs0, "click_at", {"x": 500, "y": 500})
+            self.assertEqual(d_a.decision, "allow")
+            rs1, _ = gr.register_observation(_rec(k * 2, (20, 20, 20)))
+            gr.record_transition(step=k * 2 - 1, from_state_id=rs0, action_key=d_a.action_key, desc=d_a.desc, to_state_id=rs1, had_visual_change=True)
+            d_b = gr.check_before_action(rs1, "click_at", {"x": 200, "y": 200})
+            self.assertEqual(d_b.decision, "allow")
+            rs_back, _ = gr.register_observation(_rec(k * 2 + 1, (240, 240, 240)))
+            gr.record_transition(step=k * 2, from_state_id=rs1, action_key=d_b.action_key, desc=d_b.desc, to_state_id=rs_back, had_visual_change=True)
+
+
 if __name__ == "__main__":
     unittest.main()
