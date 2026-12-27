@@ -888,25 +888,50 @@ class LocalModel:
 
 
 class MicVad:
-    """Bounded gain with immediate peak limiting and 384 ms of onset history."""
-    def __init__(self):
+    """Bounded gain with immediate peak limiting, adaptive noise-floor tracking, and 384+ ms of onset history."""
+    def __init__(self, *, hangover_ms: Optional[int] = None, start_ms: int = 64):
         import numpy as np
+        import math
         from skydive_agent.audio.vad import make_vad
         from skydive_agent.config import VADConfig
         self.np = np
+        self._math = math
         self.mode = "轻声"
-        self.engine = make_vad(VADConfig(backend="silero", hangover_ms=HANGOVER,
-                                        speech_dbfs=-43, silero_threshold=.42, start_ms=64,
+        self.hangover_ms = int(hangover_ms) if hangover_ms is not None else int(HANGOVER)
+        self.start_ms = int(start_ms)
+        self.engine = make_vad(VADConfig(backend="silero", hangover_ms=self.hangover_ms,
+                                        speech_dbfs=-43, silero_threshold=.42, start_ms=self.start_ms,
                                         streaming_partial=False))
+        self.noise_floor_dbfs = -56.0
+        self.last_peak_dbfs = -90.0
+        self.effective_speech_dbfs = -43.0
         self.reset()
 
     def reset(self):
         self.engine.reset()
         self.gain = SENSITIVITY[self.mode]
         self.level = 0
+        self.noise_floor_dbfs = -56.0
+        self.last_peak_dbfs = -90.0
+        self.effective_speech_dbfs = -43.0
+        if hasattr(self.engine, "cfg") and hasattr(self.engine.cfg, "speech_dbfs"):
+            self.engine.cfg.speech_dbfs = -43.0
         self.recent = deque(maxlen=14)
         self.prefix = b""
         self.pending = bytearray()
+
+    @property
+    def last_vad_stats(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "noise_floor_dbfs": round(self.noise_floor_dbfs, 1),
+            "effective_speech_dbfs": round(self.effective_speech_dbfs, 1),
+            "peak_dbfs": round(self.last_peak_dbfs, 1),
+            "gain": round(float(self.gain), 2),
+            "start_ms": self.start_ms,
+            "hangover_ms": self.hangover_ms,
+            "in_speech": bool(self.engine.in_speech),
+        }
 
     def feed(self, pcm):
         np = self.np
@@ -916,6 +941,23 @@ class MicVad:
             samples = np.frombuffer(self.pending[:1024], dtype="<i2").astype(np.float32)
             del self.pending[:1024]
             peak = float(np.max(np.abs(samples)))
+            rms = float(np.sqrt(np.mean(samples * samples)))
+            peak_dbfs = 20.0 * self._math.log10(max(1.0, peak) / 32768.0)
+            rms_dbfs = 20.0 * self._math.log10(max(1.0, rms) / 32768.0)
+            self.last_peak_dbfs = peak_dbfs
+            # Smoothly track ambient noise baseline ONLY during non-speech windows
+            if not self.engine.in_speech:
+                if rms_dbfs < self.noise_floor_dbfs + 9.0:
+                    self.noise_floor_dbfs = max(-68.0, min(-30.0, self.noise_floor_dbfs * 0.94 + rms_dbfs * 0.06))
+                elif rms_dbfs < -25.0:
+                    # Slow upward drift for sustained ambient background noise (fans/traffic)
+                    self.noise_floor_dbfs = max(-68.0, min(-30.0, self.noise_floor_dbfs * 0.985 + rms_dbfs * 0.015))
+            # Actively feed adaptive noise-floor threshold into Silero VAD gate (clamped to preserve quiet voice!)
+            mode_floor = {"标准": -40.0, "轻声": -46.0, "很轻": -50.0}.get(self.mode, -46.0)
+            adaptive_dbfs = max(mode_floor, min(-28.0, self.noise_floor_dbfs + 11.0))
+            self.effective_speech_dbfs = adaptive_dbfs
+            if hasattr(self.engine, "cfg") and hasattr(self.engine.cfg, "speech_dbfs"):
+                self.engine.cfg.speech_dbfs = adaptive_dbfs
             self.gain = max(1, min(SENSITIVITY[self.mode], self.gain*1.04, 29000/max(1,peak)))
             boosted = (samples*self.gain).astype("<i2").tobytes()
             self.level = min(100, max(self.level*.84, peak*self.gain/160))

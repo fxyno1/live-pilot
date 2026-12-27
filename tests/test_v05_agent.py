@@ -430,8 +430,8 @@ class RouteBVisualMouseTests(unittest.TestCase):
         vm = Mock()
         reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm)
 
-        self.assertEqual(len(CORE_TOOL_NAMES), 25)
-        self.assertEqual(len(reg.to_ollama_tools(CORE_TOOL_NAMES)), 25)
+        self.assertEqual(len(CORE_TOOL_NAMES), 28)
+        self.assertEqual(len(reg.to_ollama_tools(CORE_TOOL_NAMES)), 28)
         # type_text schema has no submit_enter bundling!
         tt_props = reg.get("type_text").parameters["properties"]
         self.assertNotIn("submit_enter", tt_props)
@@ -840,6 +840,1206 @@ class CloudBrainAndSettingsTests(unittest.TestCase):
         self.assertTrue(res_l.ok)
         self.assertEqual(res_l.data["source"], "local_vlm")
         self.assertEqual(res_l.data["xy"], [120, 340])
+
+
+class P0SpeedAndStateProtocolTests(unittest.TestCase):
+    def test_tiled_ocr_cache_hits_on_static_and_invalidates_on_small_local_change(self):
+        from PIL import Image, ImageDraw
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker(ocr_cache_ttl_s=5.0)
+        ocr_calls = [0]
+        def _fake_ocr(_jpg):
+            ocr_calls[0] += 1
+            return {"ok": True, "width": 640, "height": 400, "lines": [{"text": f"call-{ocr_calls[0]}", "words": [{"text": f"call-{ocr_calls[0]}", "x": 20, "y": 20, "w": 60, "h": 16}]}]}
+        from live_pilot.visual_mouse import extract_ocr_elements_with_xy
+
+        img1 = Image.new("RGB", (640, 400), (240, 240, 240))
+        fr1 = ScreenFrame(image=img1, jpeg_bytes=b"a", vlm_jpeg_bytes=b"v1", width=640, height=400)
+        rec1, m1 = tracker.observe_and_cache(fr1, fg_hwnd=100, focus_hwnd=100, fg_title="Edge", include_ocr=True, ocr_fn=_fake_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertFalse(m1["ocr_cache_hit"])
+        self.assertEqual(ocr_calls[0], 1)
+
+        # Identical frame -> OCR cache HIT (zero extra OCR call!)
+        fr2 = ScreenFrame(image=img1.copy(), jpeg_bytes=b"a", vlm_jpeg_bytes=b"v2", width=640, height=400)
+        rec2, m2 = tracker.observe_and_cache(fr2, fg_hwnd=100, focus_hwnd=100, fg_title="Edge", include_ocr=True, ocr_fn=_fake_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertTrue(m2["ocr_cache_hit"])
+        self.assertEqual(ocr_calls[0], 1)
+        self.assertGreater(rec2.frame_id, rec1.frame_id)
+
+        # Tiny local change (< 0.35% of full screen, simulating a 1-line dropdown / small popup!)
+        # MUST invalidate cache because local tile diff exceeds 0.008!
+        img3 = img1.copy()
+        ImageDraw.Draw(img3).rectangle([40, 40, 96, 54], fill=(20, 20, 20))  # 56*14 / (640*400) = 0.30% global!
+        fr3 = ScreenFrame(image=img3, jpeg_bytes=b"b", vlm_jpeg_bytes=b"v3", width=640, height=400)
+        _rec3, m3 = tracker.observe_and_cache(fr3, fg_hwnd=100, focus_hwnd=100, fg_title="Edge", include_ocr=True, ocr_fn=_fake_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertFalse(m3["ocr_cache_hit"])
+        self.assertLess(m3["global_diff"], 0.005)
+        self.assertGreaterEqual(m3["max_tile_diff"], 0.008)
+        self.assertEqual(ocr_calls[0], 2)
+
+        # include_ocr=False skips OCR completely
+        _rec4, m4 = tracker.observe_and_cache(fr3, fg_hwnd=100, focus_hwnd=100, fg_title="Edge", include_ocr=False, ocr_fn=_fake_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertTrue(m4["ocr_skipped"])
+        self.assertEqual(ocr_calls[0], 2)
+
+        # State revision bump invalidates cache even on identical image
+        tracker.bump_state_revision("click_at")
+        _rec5, m5 = tracker.observe_and_cache(fr3, fg_hwnd=100, focus_hwnd=100, fg_title="Edge", include_ocr=True, ocr_fn=_fake_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertFalse(m5["ocr_cache_hit"])
+        self.assertEqual(ocr_calls[0], 3)
+        tracker.close()
+
+    def test_single_capture_same_frame_reuse_and_history_image_pruning(self):
+        from PIL import Image
+        from live_pilot.agent_brain import prune_history_images
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        # 1. History pruning keeps strictly the latest 2 screenshots
+        msgs = [{"role": "system", "content": "sys"}]
+        for i in range(4):
+            msgs.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"frame {i}"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{i}"}},
+                ],
+            })
+        pruned = prune_history_images(msgs, max_images=2)
+        kept_imgs = [
+            p["image_url"]["url"]
+            for m in pruned
+            if isinstance(m.get("content"), list)
+            for p in m["content"]
+            if p.get("type") == "image_url"
+        ]
+        self.assertEqual(kept_imgs, ["data:image/jpeg;base64,IMG2", "data:image/jpeg;base64,IMG3"])
+        self.assertIn("历史截图已省略", pruned[1]["content"])
+
+        # 2. Single capture feeds BOTH observe_screen OCR and vision attachment (capture_fn called ONCE!)
+        cap_count = [0]
+        def _cap():
+            cap_count[0] += 1
+            return ScreenFrame(image=Image.new("RGB", (320, 200)), jpeg_bytes=b"jpg", vlm_jpeg_bytes=b"vlm_bytes", width=320, height=200)
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.capture_fn.side_effect = _cap
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 320, "height": 200, "lines": []}
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], state_tracker=tracker)
+
+        llm = Mock()
+        llm.model = "deepseek-flash"
+        llm.supports_vision = True
+        llm.chat_with_tools.side_effect = [
+            ([{"id": "c1", "function": {"name": "observe_screen", "arguments": {"include_ocr": True}}}], "", {"wall_ms": 20}),
+            ([], "看到了。", {"wall_ms": 20}),
+        ]
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, capture_fn=_cap, state_tracker=tracker, attach_initial_frame=False)
+        tr = brain.run_turn("看屏幕", threading.Event())
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(cap_count[0], 1)  # Strictly ONE capture for both OCR + VLM!
+        tracker.close()
+
+    def test_stale_coordinate_rejected_with_input_nack_and_batch_auto_observe(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        cap_calls = [0]
+        def _cap():
+            cap_calls[0] += 1
+            col = (20 * cap_calls[0] % 255, 100, 180)
+            return ScreenFrame(image=Image.new("RGB", (1000, 800), col), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=1000, height=800)
+        sa.capture_fn.side_effect = _cap
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 1000, "height": 800, "lines": []}
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(300, 300), target_hwnd=1001, yielded=False, error="")
+
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+
+        # Observe when foreground is HWND=1001
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            obs = reg.execute("observe_screen", {"include_ocr": False}, threading.Event())
+        self.assertTrue(obs.ok)
+        fid1 = obs.data["frame_id"]
+
+        # Foreground switches to HWND=2002 before click_at -> MUST reject with input_nack and NEVER click!
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 2002, "focus_hwnd": 2002, "fg_pid": 2}):
+            nack = reg.execute("click_at", {"x": 300, "y": 300}, threading.Event())
+        self.assertFalse(nack.ok)
+        self.assertEqual(nack.status, "input_nack")
+        self.assertEqual(nack.data["reason"], "stale_input_context")
+        vm.click_at.assert_not_called()
+
+        # Clicking y=780 on 800px screen when hit-test is NOT a taskbar MUST be rejected!
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 2002, "focus_hwnd": 2002, "fg_pid": 2}), \
+             patch("live_pilot.desktop_state.default_hit_test_window_class", return_value="Chrome_WidgetWin_1"):
+            btn_nack = reg.execute("click_at", {"x": 50, "y": 780}, threading.Event())
+        self.assertFalse(btn_nack.ok)
+        self.assertEqual(btn_nack.status, "input_nack")
+        vm.click_at.assert_not_called()
+
+        # Genuine taskbar hit-test (`Shell_TrayWnd`) IS allowed even if foreground changed
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 2002, "focus_hwnd": 2002, "fg_pid": 2}), \
+             patch("live_pilot.desktop_state.default_hit_test_window_class", return_value="Shell_TrayWnd"):
+            tb_ok = reg.execute("click_at", {"x": 50, "y": 780}, threading.Event())
+        self.assertTrue(tb_ok.ok)
+        vm.click_at.assert_called_once()
+
+        # Explicit stale expected_frame_id is rejected
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            tracker.record_post_action_frame(_cap(), fg_hwnd=1001, focus_hwnd=1001, fg_title="T")
+            nack_fid = reg.execute("click_at", {"x": 300, "y": 300, "expected_frame_id": fid1}, threading.Event())
+        self.assertFalse(nack_fid.ok)
+        self.assertEqual(nack_fid.status, "input_nack")
+        self.assertEqual(nack_fid.data["reason"], "stale_frame_id")
+
+        # Batched actions [click_at, press_key] trigger ONLY ONE post-action auto_observe at end of batch!
+        reg.register(ToolSpec("press_key", "k", {"type": "object", "properties": {"key": {"type": "string"}}}, lambda _a, _t: ToolResult(True, "hotkey", verified=True, side_effect=True), side_effect=True))
+        before_caps = cap_calls[0]
+        seen_msgs = []
+        llm = Mock()
+        llm.model = "deepseek-flash"
+        llm.supports_vision = True
+        def _llm(m, *_a, **_kw):
+            seen_msgs.append(m)
+            if len(seen_msgs) == 1:
+                return ([
+                    {"id": "b1", "function": {"name": "click_at", "arguments": {"x": 300, "y": 300}}},
+                    {"id": "b2", "function": {"name": "press_key", "arguments": {"key": "enter"}}},
+                ], "", {"wall_ms": 15})
+            return ([], "完成。", {"wall_ms": 15})
+        llm.chat_with_tools.side_effect = _llm
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, capture_fn=_cap, state_tracker=tracker, auto_observe_after_action=True, attach_initial_frame=False)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            tr = brain.run_turn("点击并回车", threading.Event())
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(cap_calls[0] - before_caps, 1)  # Strictly ONE auto_observe capture after entire batch!
+        self.assertEqual(seen_msgs[1][-1]["role"], "user")
+        self.assertIn("动作后自动回传新画面", seen_msgs[1][-1]["content"][0]["text"])
+        tracker.close()
+
+    def test_p4_analyze_logs_summarizes_new_p0_metrics(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("analyze_logs", r"E:\live-pilot\tools\analyze_logs.py")
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        events = [
+            {"ts": "2026-12-27T10:00:00.000", "turn_id": "t1", "event": "user_input", "data": {"utterance": "搜东西", "source": "text"}},
+            {"ts": "2026-12-27T10:00:01.000", "turn_id": "t1", "event": "model_call", "data": {"step": 1, "llm_ms": 800, "prompt_tokens": 3000, "tool_names": ["observe_screen"]}},
+            {"ts": "2026-12-27T10:00:01.200", "turn_id": "t1", "event": "tool_call", "data": {"step": 1, "tool": "observe_screen", "ok": True, "exec_ms": 200, "ocr_cache_hit": True}},
+            {"ts": "2026-12-27T10:00:02.000", "turn_id": "t1", "event": "tool_call", "data": {"step": 2, "tool": "click_at", "ok": False, "status": "input_nack", "exec_ms": 2}},
+            {"ts": "2026-12-27T10:00:02.200", "turn_id": "t1", "event": "auto_observe", "data": {"step": 2, "elapsed_ms": 55.0, "screen_changed": True}},
+            {"ts": "2026-12-27T10:00:03.000", "turn_id": "t1", "event": "turn_end", "data": {"status": "completed", "steps_count": 2, "elapsed_ms": 3000, "termination_reason": "reply_user"}},
+        ]
+        s = mod.summarize_events(events)
+        self.assertEqual(s["observe_calls"], 1)
+        self.assertEqual(s["ocr_cache_hits"], 1)
+        self.assertEqual(s["ocr_cache_hit_pct"], 100.0)
+        self.assertEqual(s["auto_observe_count"], 1)
+        self.assertEqual(s["input_nack_count"], 1)
+        self.assertEqual(s["obs_llm_ms"], 800.0)
+
+
+class P05RegressionTests(unittest.TestCase):
+    """Exact reproduction tests required by Codex P0 review (§2.1, §2.2, §2.3)."""
+
+    def test_21_batch_aborts_on_input_nack_and_skips_enter(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        cap_calls = [0]
+
+        def _cap():
+            cap_calls[0] += 1
+            return ScreenFrame(
+                image=Image.new("RGB", (1000, 800), (30 * cap_calls[0] % 255, 100, 180)),
+                jpeg_bytes=b"j",
+                vlm_jpeg_bytes=b"v",
+                width=1000,
+                height=800,
+            )
+
+        sa.capture_fn.side_effect = _cap
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(300, 300), target_hwnd=1001, yielded=False, error="")
+        press_mock = Mock(return_value=ToolResult(True, "hotkey", verified=True, side_effect=True))
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 1000, "height": 800, "lines": []}
+        reg = build_default_tool_registry(
+            app_index=idx,
+            screen_agent=sa,
+            uia=Mock(),
+            grounder=grounder,
+            recent_actions_getter=lambda: [],
+            visual_mouse=vm,
+            state_tracker=tracker,
+        )
+        reg.register(ToolSpec(
+            "press_key",
+            "mock enter",
+            {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}},
+            press_mock,
+            side_effect=True,
+        ))
+
+        # Baseline observation on HWND 1001
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            obs = reg.execute("observe_screen", {"include_ocr": False}, threading.Event())
+        self.assertTrue(obs.ok)
+
+        seen_msgs = []
+        llm = Mock()
+        llm.model = "mock-cloud"
+        llm.supports_vision = True
+
+        def _llm(msgs, *_a, **_kw):
+            seen_msgs.append(list(msgs))
+            if len(seen_msgs) == 1:
+                return ([
+                    {"id": "c_click", "function": {"name": "click_at", "arguments": {"x": 300, "y": 300}}},
+                    {"id": "c_enter", "function": {"name": "press_key", "arguments": {"key": "enter"}}},
+                ], "", {"wall_ms": 10})
+            return ([], "已发现切窗，未执行回车。", {"wall_ms": 10})
+
+        llm.chat_with_tools.side_effect = _llm
+        brain = AgentBrain(
+            registry=reg,
+            app_index=idx,
+            llm_client=llm,
+            capture_fn=_cap,
+            state_tracker=tracker,
+            auto_observe_after_action=True,
+            attach_initial_frame=False,
+        )
+        # Switch foreground to HWND 2002 before batch executes!
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 2002, "focus_hwnd": 2002, "fg_pid": 2}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 2002, "focus_hwnd": 2002, "fg_pid": 2}):
+            tr = brain.run_turn("点击并回车", threading.Event())
+
+        self.assertEqual(vm.click_at.call_count, 0)
+        self.assertEqual(press_mock.call_count, 0)
+        # Both tool_call_ids MUST receive tool receipts strictly before any user vision message
+        tail = seen_msgs[1][2:]
+        self.assertEqual([m["role"] for m in tail[:3]], ["assistant", "tool", "tool"])
+        self.assertEqual([m["tool_call_id"] for m in tail[1:3]], ["c_click", "c_enter"])
+        self.assertIn("skipped", tail[2]["content"])
+        # Vision frame (if any) must appear AFTER all tool receipts, at most 1
+        user_imgs = [m for m in tail[3:] if m["role"] == "user"]
+        self.assertLessEqual(len(user_imgs), 1)
+        # Next turn was NOT silently accepted as "completed" if it tried to claim done without re-observation
+        self.assertNotEqual(tr.termination_reason, "direct_reply")
+        tracker.close()
+
+    def test_22_ocr_cache_does_not_renew_ttl_and_detects_small_text_change(self):
+        from unittest.mock import patch
+        from PIL import Image, ImageDraw
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+        from live_pilot.visual_mouse import extract_ocr_elements_with_xy
+
+        tracker = DesktopStateTracker(ocr_cache_ttl_s=2.5)
+        current_digit = ["1"]
+        ocr_calls = [0]
+
+        def _fake_ocr(_jpg):
+            ocr_calls[0] += 1
+            d = current_digit[0]
+            return {
+                "ok": True,
+                "width": 2560,
+                "height": 1600,
+                "lines": [{"text": d, "words": [{"text": d, "x": 300, "y": 300, "w": 16, "h": 16}]}],
+            }
+
+        def _make_digit_frame(digit: str) -> ScreenFrame:
+            img = Image.new("RGB", (2560, 1600), (255, 255, 255))
+            draw = ImageDraw.Draw(img)
+            # Small 16px-tall dark glyph at (300, 300) varying by digit
+            draw.rectangle([300, 300, 312, 316], fill=(255, 255, 255))
+            if digit == "1":
+                draw.line([(306, 300), (306, 316)], fill=(0, 0, 0), width=2)
+            elif digit == "2":
+                draw.rectangle([300, 300, 312, 306], fill=(0, 0, 0))
+            elif digit == "3":
+                draw.rectangle([300, 306, 312, 316], fill=(0, 0, 0))
+            else:
+                draw.rectangle([300, 300, 312, 316], fill=(0, 0, 0))
+            return ScreenFrame(image=img, jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=2560, height=1600)
+
+        outputs = []
+        for t_sec, digit in ((0.0, "1"), (2.0, "2"), (4.0, "3"), (6.0, "4")):
+            current_digit[0] = digit
+            with patch("live_pilot.desktop_state.time.monotonic", return_value=100.0 + t_sec):
+                rec, _meta = tracker.observe_and_cache(
+                    _make_digit_frame(digit),
+                    fg_hwnd=1001,
+                    focus_hwnd=1001,
+                    fg_title="Doc",
+                    include_ocr=True,
+                    ocr_fn=_fake_ocr,
+                    extract_fn=extract_ocr_elements_with_xy,
+                )
+            outputs.append(rec.ocr_lines[0] if rec.ocr_lines else "")
+
+        # Must NOT output ['1', '1', '1', '1']!
+        self.assertEqual(outputs, ["1", "2", "3", "4"])
+        self.assertEqual(ocr_calls[0], 4)
+        tracker.close()
+
+    def test_23_no_blind_bottom_84px_bypass_on_foreground_switch(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.capture_fn.return_value = ScreenFrame(
+            image=Image.new("RGB", (1000, 800), (200, 200, 200)),
+            jpeg_bytes=b"j",
+            vlm_jpeg_bytes=b"v",
+            width=1000,
+            height=800,
+        )
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 1000, "height": 800, "lines": []}
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(500, 780), target_hwnd=2002, yielded=False, error="")
+
+        reg = build_default_tool_registry(
+            app_index=idx,
+            screen_agent=sa,
+            uia=Mock(),
+            grounder=grounder,
+            recent_actions_getter=lambda: [],
+            visual_mouse=vm,
+            state_tracker=tracker,
+        )
+
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            reg.execute("observe_screen", {"include_ocr": False}, threading.Event())
+
+        # Foreground switched to 2002, clicking a button at y=780 (NOT a real taskbar!) MUST be rejected!
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 2002, "focus_hwnd": 2002, "fg_pid": 2}), \
+             patch("live_pilot.desktop_state.default_hit_test_window_class", return_value="Button"):
+            nack = reg.execute("click_at", {"x": 500, "y": 780}, threading.Event())
+        self.assertFalse(nack.ok)
+        self.assertEqual(nack.status, "input_nack")
+        vm.click_at.assert_not_called()
+        tracker.close()
+
+    def test_22b_ocr_cache_ttl_origin_failure_recovery_and_drift(self):
+        from unittest.mock import patch
+        from PIL import Image, ImageDraw
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+        from live_pilot.visual_mouse import extract_ocr_elements_with_xy
+
+        tracker = DesktopStateTracker(ocr_cache_ttl_s=2.5)
+        calls = [0]
+        fail_next = [False]
+
+        def _ocr(_jpg):
+            calls[0] += 1
+            if fail_next[0]:
+                fail_next[0] = False
+                return {"ok": False}
+            return {"ok": True, "width": 640, "height": 400, "lines": [{"text": f"v{calls[0]}", "words": [{"text": f"v{calls[0]}", "x": 50, "y": 50, "w": 40, "h": 14}]}]}
+
+        base_img = Image.new("RGB", (640, 400), (255, 255, 255))
+        # t=0.0 -> miss (no_cache), calls=1
+        with patch("live_pilot.desktop_state.time.monotonic", return_value=10.0):
+            _, m0 = tracker.observe_and_cache(ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400), fg_hwnd=1, focus_hwnd=1, fg_title="T", include_ocr=True, ocr_fn=_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertEqual(m0["ocr_miss_reason"], "no_cache")
+        src_fid = m0["ocr_source_frame_id"]
+
+        # t=1.5 -> hit (age=1500ms, still measured from t=0.0!), calls=1
+        with patch("live_pilot.desktop_state.time.monotonic", return_value=11.5):
+            _, m1 = tracker.observe_and_cache(ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400), fg_hwnd=1, focus_hwnd=1, fg_title="T", include_ocr=True, ocr_fn=_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertTrue(m1["ocr_cache_hit"])
+        self.assertEqual(m1["ocr_source_frame_id"], src_fid)
+        self.assertAlmostEqual(m1["ocr_age_ms"], 1500.0, delta=5.0)
+        self.assertEqual(calls[0], 1)
+
+        # t=2.6 -> TTL expired against ORIGINAL t=0.0 (even though t=1.5 hit!), calls=2
+        with patch("live_pilot.desktop_state.time.monotonic", return_value=12.6):
+            _, m2 = tracker.observe_and_cache(ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400), fg_hwnd=1, focus_hwnd=1, fg_title="T", include_ocr=True, ocr_fn=_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertFalse(m2["ocr_cache_hit"])
+        self.assertEqual(m2["ocr_miss_reason"], "ttl_expired")
+        self.assertEqual(calls[0], 2)
+
+        # OCR failure must NOT be cached and must recover cleanly on next call
+        fail_next[0] = True
+        with patch("live_pilot.desktop_state.time.monotonic", return_value=16.0):
+            rec_f, mf = tracker.observe_and_cache(ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400), fg_hwnd=1, focus_hwnd=1, fg_title="T", include_ocr=True, ocr_fn=_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertFalse(mf["ocr_ok"])
+        self.assertEqual(mf["ocr_miss_reason"], "ocr_failed")
+        self.assertIsNone(rec_f.ocr_elements)
+        self.assertIsNone(tracker.ocr_source)
+
+        with patch("live_pilot.desktop_state.time.monotonic", return_value=16.5):
+            rec_ok, mok = tracker.observe_and_cache(ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400), fg_hwnd=1, focus_hwnd=1, fg_title="T", include_ocr=True, ocr_fn=_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertTrue(mok["ocr_ok"])
+        self.assertFalse(mok["ocr_cache_hit"])
+        self.assertEqual(rec_ok.ocr_lines, ["v4"])
+
+        # Negative origin shift (secondary monitor) invalidates cache
+        with patch("live_pilot.desktop_state.time.monotonic", return_value=16.8):
+            _, mg = tracker.observe_and_cache(ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400, origin_x=-1920, origin_y=0), fg_hwnd=1, focus_hwnd=1, fg_title="T", include_ocr=True, ocr_fn=_ocr, extract_fn=extract_ocr_elements_with_xy)
+        self.assertFalse(mg["ocr_cache_hit"])
+        self.assertEqual(mg["ocr_miss_reason"], "geometry_changed")
+
+        # Separate hwnd_changed / title_changed / focus_changed flags
+        _, info = tracker.record_post_action_frame(
+            ScreenFrame(image=base_img.copy(), jpeg_bytes=b"1", vlm_jpeg_bytes=b"", width=640, height=400, origin_x=-1920, origin_y=0),
+            fg_hwnd=1,
+            focus_hwnd=1,
+            fg_title="New Tab Title",
+        )
+        self.assertFalse(info["hwnd_changed"])
+        self.assertFalse(info["fg_changed"])
+        self.assertTrue(info["title_changed"])
+        self.assertTrue(info["context_changed"])
+        tracker.close()
+
+    def test_composite_click_and_type_safety_and_draft_guard(self):
+        from unittest.mock import patch
+        from live_pilot.screen_agent import WindowTargetSnapshot
+        from live_pilot.desktop_state import DesktopStateTracker
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.authorize_keyboard_fn = None
+        snap = WindowTargetSnapshot(hwnd=123, pid=456, title="Search", cls="Chrome", exe_name="chrome.exe", app_category="browser", display_app_name="Chrome", client_rect_screen=(0, 0, 1200, 800), window_rect=(0, 0, 1200, 800), dpi=96)
+        sa._current_target_snapshot = Mock(return_value=snap)
+        sa.executor.type_text.return_value = Mock(ok=True, delivery="keyboard_sendinput", reason="")
+        sa.run_command.return_value = Mock(status="hotkey", verified=True, delivery="keyboard_sendinput", message="")
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(300, 200), target_hwnd=123, yielded=False, error="")
+        tracker = DesktopStateTracker()
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+
+        # 1. as_draft=True FORBIDS submit even if submit=True is passed!
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 123, "focus_hwnd": 123}):
+            rd = reg.execute("click_and_type", {"x": 300, "y": 200, "text": "草稿", "as_draft": True, "submit": True}, threading.Event())
+        self.assertTrue(rd.ok)
+        self.assertFalse(rd.data["submitted"])
+        self.assertEqual(rd.data["atomic_actions_count"], 2)
+        sa.run_command.assert_not_called()
+
+        # 2. Mid-action window switch AFTER click aborts BEFORE typing or Enter!
+        vm.click_at.reset_mock()
+        sa.executor.type_text.reset_mock()
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", side_effect=[
+            {"fg_hwnd": 123, "focus_hwnd": 123},
+            {"fg_hwnd": 999, "focus_hwnd": 999},
+        ]):
+            ra = reg.execute("click_and_type", {"x": 300, "y": 200, "text": "危险", "submit": True}, threading.Event())
+        self.assertFalse(ra.ok)
+        self.assertEqual(ra.status, "focus_changed")
+        sa.executor.type_text.assert_not_called()
+        sa.run_command.assert_not_called()
+
+        # 3. Normal explicit submit=True records 3 atomic actions (click_at + type_text + press_key)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 123, "focus_hwnd": 123}):
+            rs = reg.execute("click_and_type", {"x": 300, "y": 200, "text": "查询", "submit": True}, threading.Event())
+        self.assertTrue(rs.ok)
+        self.assertTrue(rs.data["submitted"])
+        self.assertEqual(rs.data["atomic_actions_count"], 3)
+        tracker.close()
+
+    def test_wait_for_change_ignores_cursor_blink_and_initial_frame_skips_chat(self):
+        from unittest.mock import patch
+        from PIL import Image, ImageDraw
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        img_a = Image.new("RGB", (640, 400), (240, 240, 240))
+        img_b = img_a.copy()
+        ImageDraw.Draw(img_b).rectangle([0, 0, 640, 200], fill=(30, 80, 180))  # major change
+        seq = [img_a, img_a, img_b]
+        pos = [0]
+
+        def _cap():
+            i = min(pos[0], len(seq) - 1)
+            pos[0] += 1
+            return ScreenFrame(image=seq[i].copy(), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+
+        sa.capture_fn.side_effect = _cap
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 640, "height": 400, "lines": [{"text": "Loaded!", "words": [{"text": "Loaded!", "x": 20, "y": 20, "w": 80, "h": 20}]}]}
+        tracker = DesktopStateTracker()
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], state_tracker=tracker)
+
+        res = reg.execute("wait_for_change", {"timeout_ms": 1500, "poll_ms": 100, "expected_text": "Loaded!"}, threading.Event())
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, "text_appeared")
+        # OCR ran only for check + final cache (NOT on unchanged tick!)
+        self.assertLessEqual(grounder.ocr.recognize.call_count, 2)
+
+        # Pure chat utterance skips Turn 0 initial frame capture!
+        chat_caps = [0]
+        llm = Mock()
+        llm.model = "deepseek-flash"
+        llm.supports_vision = True
+        llm.chat_with_tools.return_value = ([], "你好！有什么我可以帮你的？", {"wall_ms": 10})
+        brain = AgentBrain(registry=reg, app_index=idx, llm_client=llm, capture_fn=lambda: (chat_caps.__setitem__(0, chat_caps[0] + 1) or _cap()), state_tracker=tracker, attach_initial_frame=True)
+        tr_chat = brain.run_turn("你好", threading.Event())
+        self.assertEqual(tr_chat.status, "completed")
+        self.assertEqual(chat_caps[0], 0)
+
+        # Visual task DOES attach Turn 0 initial frame!
+        tr_vis = brain.run_turn("帮我打开浏览器搜索天气", threading.Event())
+        self.assertEqual(tr_vis.status, "completed")
+        self.assertEqual(chat_caps[0], 1)
+        tracker.close()
+
+
+class P06RegressionTests(unittest.TestCase):
+    """Exact reproduction tests required by Codex P0.5 review (§1, §2a, §2b)."""
+
+    def test_1_same_window_focus_drift_during_type_blocks_enter(self):
+        from unittest.mock import patch
+        from live_pilot.screen_agent import WindowTargetSnapshot
+        from live_pilot.desktop_state import DesktopStateTracker
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.authorize_keyboard_fn = None
+        snap = WindowTargetSnapshot(hwnd=123, pid=456, title="Chat", cls="Chrome", exe_name="chrome.exe", app_category="browser", display_app_name="Chrome", client_rect_screen=(0, 0, 1200, 800), window_rect=(0, 0, 1200, 800), dpi=96)
+        sa._current_target_snapshot = Mock(return_value=snap)
+        focus_state = {"fg_hwnd": 123, "focus_hwnd": 111, "caret_hwnd": 111}
+
+        def _type_and_drift(*_a, **_kw):
+            # Simulate focus moving to a DIFFERENT input control inside the SAME top-level HWND 123!
+            focus_state["focus_hwnd"] = 222
+            focus_state["caret_hwnd"] = 222
+            return Mock(ok=True, delivery="keyboard_sendinput", reason="")
+
+        sa.executor.type_text.side_effect = _type_and_drift
+        enter_mock = Mock(return_value=Mock(status="hotkey", verified=True, delivery="keyboard_sendinput", message=""))
+        sa.run_command.side_effect = enter_mock
+        vm = Mock()
+        tracker = DesktopStateTracker()
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", side_effect=lambda: dict(focus_state)):
+            res = reg.execute("type_and_enter", {"text": "mock", "submit": True}, threading.Event())
+
+        self.assertFalse(res.ok)
+        self.assertNotEqual(res.status, "typed_and_submitted")
+        self.assertEqual(enter_mock.call_count, 0)
+        self.assertFalse(res.data.get("submitted", False))
+        tracker.close()
+
+    def test_2a_warm_dis_2_replay_intercepts_3rd_blind_click(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        log_path = Path(r"E:\live-pilot-p0\results\p05_20261227_r2\warm_dis_2\live-pilot-2026-12-27.jsonl")
+        self.assertTrue(log_path.exists())
+        evs = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        # Extract the exact (300, 125) click streak from warm_dis_2
+        streak = [
+            (e["data"]["args"]["x"], e["data"]["args"]["y"])
+            for e in evs
+            if e.get("event") == "tool_call"
+            and e["data"].get("tool") == "click_at"
+            and (e["data"]["args"].get("x"), e["data"]["args"].get("y")) == (300, 125)
+        ]
+        self.assertEqual(len(streak), 37)
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        # Simulate rotating globe background (2 tiny changing tiles, NO major change / NO title change!)
+        tick = [0]
+        def _cap():
+            tick[0] += 1
+            img = Image.new("RGB", (640, 400), (240, 240, 240))
+            if tick[0] % 2 == 0:
+                from PIL import ImageDraw
+                ImageDraw.Draw(img).rectangle([500, 300, 520, 320], fill=(40, 120, 200))
+            return ScreenFrame(image=img, jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+
+        sa.capture_fn.side_effect = _cap
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 640, "height": 400, "lines": []}
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(300, 125), target_hwnd=1001, yielded=False, error="")
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+
+        # Replay first 8 identical (300, 125) clicks (model keeps retrying same coord even with warnings)
+        responses = [
+            ([{"id": f"r{i}", "function": {"name": "click_at", "arguments": {"x": 300, "y": 125}}}], "", {"wall_ms": 5})
+            for i in range(8)
+        ] + [([], "已停止盲点并说明阻塞点。", {"wall_ms": 5})]
+        llm = Mock()
+        llm.model = "mock"
+        llm.supports_vision = True
+        llm.chat_with_tools.side_effect = responses
+
+        brain = AgentBrain(
+            registry=reg,
+            app_index=idx,
+            llm_client=llm,
+            capture_fn=_cap,
+            state_tracker=tracker,
+            auto_observe_after_action=True,
+            attach_initial_frame=False,
+        )
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="Google Earth"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="Google Earth"):
+            brain.run_turn("点击搜索框", threading.Event())
+
+        # The 3rd unsubstantiated blind click MUST NOT execute!
+        self.assertLessEqual(vm.click_at.call_count, 2)
+        tracker.close()
+
+    def test_2b_decision_frame_binding_on_second_tool_and_spoofed_version(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        fr = ScreenFrame(image=Image.new("RGB", (640, 400), (240, 240, 240)), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+        sa.capture_fn.return_value = fr
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 640, "height": 400, "lines": []}
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(200, 200), target_hwnd=1001, yielded=False, error="")
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+        reg.register(ToolSpec("fake_switch", "switch fg", {"type": "object", "properties": {}}, lambda _a, _t: ToolResult(True, "activated", verified=True, side_effect=True), side_effect=True))
+
+        # Seed observation at frame_id=1 on HWND 1001
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            obs = reg.execute("observe_screen", {"include_ocr": False}, threading.Event())
+        fid1 = obs.data["frame_id"]
+
+        # Advance frame_id to 2 while model tries to spoof expected_frame_id=999
+        tracker.record_post_action_frame(fr, fg_hwnd=1001, focus_hwnd=1001, fg_title="T")
+        llm = Mock()
+        llm.model = "mock"
+        llm.supports_vision = True
+        llm.chat_with_tools.side_effect = [
+            # Step 1: fake_switch followed by click_at (tc_idx=1!) with spoofed expected_frame_id=999
+            ([
+                {"id": "s1", "function": {"name": "fake_switch", "arguments": {}}},
+                {"id": "s2", "function": {"name": "click_at", "arguments": {"x": 200, "y": 200, "expected_frame_id": 999}}},
+            ], "", {"wall_ms": 5}),
+            ([], "已中止。", {"wall_ms": 5}),
+        ]
+        brain = AgentBrain(
+            registry=reg,
+            app_index=idx,
+            llm_client=llm,
+            capture_fn=lambda: fr,
+            state_tracker=tracker,
+            attach_initial_frame=False,
+        )
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            brain.run_turn("切窗后点击旧坐标", threading.Event())
+
+        self.assertGreater(tracker.frame_id, fid1)
+        # click_at after fake_switch in the SAME batch MUST be rejected!
+        self.assertEqual(vm.click_at.call_count, 0)
+        tracker.close()
+
+    def test_p06_edge_cases_wait_drift_adjacent_buttons_double_click_stepper(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame, WindowTargetSnapshot
+
+        # 1. Focus drift during the 40ms post-type wait blocks Enter and returns typed_not_submitted!
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.authorize_keyboard_fn = None
+        snap = WindowTargetSnapshot(hwnd=123, pid=456, title="Dual", cls="Chrome", exe_name="chrome.exe", app_category="browser", display_app_name="Chrome", client_rect_screen=(0, 0, 1200, 800), window_rect=(0, 0, 1200, 800), dpi=96)
+        sa._current_target_snapshot = Mock(return_value=snap)
+        sa.executor.type_text.return_value = Mock(ok=True, delivery="keyboard_sendinput", reason="")
+        enter_mock = Mock(return_value=Mock(status="hotkey", verified=True, delivery="keyboard_sendinput", message=""))
+        sa.run_command.side_effect = enter_mock
+        focus_seq = [
+            {"fg_hwnd": 123, "focus_hwnd": 111, "caret_hwnd": 111},  # expected_rec
+            {"fg_hwnd": 123, "focus_hwnd": 111, "caret_hwnd": 111},  # before type
+            {"fg_hwnd": 123, "focus_hwnd": 111, "caret_hwnd": 111},  # after type
+            {"fg_hwnd": 123, "focus_hwnd": 111, "caret_hwnd": 111},  # before wait
+            {"fg_hwnd": 123, "focus_hwnd": 222, "caret_hwnd": 222},  # AFTER 40ms wait!
+        ]
+        tracker = DesktopStateTracker()
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=Mock(), state_tracker=tracker)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", side_effect=focus_seq):
+            res = reg.execute("type_and_enter", {"text": "draft_ok", "submit": True}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "typed_not_submitted")
+        self.assertTrue(res.data["typed"])
+        self.assertFalse(res.data["submitted"])
+        self.assertEqual(enter_mock.call_count, 0)
+
+        # 2. Adjacent buttons (50px apart) and intentional double-clicks are NOT conflated or blocked!
+        fr = ScreenFrame(image=Image.new("RGB", (640, 400), (240, 240, 240)), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+        sa.capture_fn.return_value = fr
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(100, 100), target_hwnd=1001, yielded=False, error="")
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 640, "height": 400, "lines": []}
+        reg2 = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+        llm = Mock()
+        llm.model = "mock"
+        llm.supports_vision = True
+        llm.chat_with_tools.side_effect = [
+            ([{"id": "a1", "function": {"name": "click_at", "arguments": {"x": 100, "y": 100}}}], "", {"wall_ms": 1}),
+            ([{"id": "a2", "function": {"name": "click_at", "arguments": {"x": 150, "y": 100}}}], "", {"wall_ms": 1}),
+            ([{"id": "a3", "function": {"name": "click_at", "arguments": {"x": 100, "y": 100}}}], "", {"wall_ms": 1}),
+            ([{"id": "a4", "function": {"name": "click_at", "arguments": {"x": 100, "y": 100, "double": True}}}], "", {"wall_ms": 1}),
+            ([{"id": "a5", "function": {"name": "click_at", "arguments": {"x": 100, "y": 100, "double": True}}}], "", {"wall_ms": 1}),
+            ([], "完成。", {"wall_ms": 1}),
+        ]
+        brain = AgentBrain(registry=reg2, app_index=idx, llm_client=llm, capture_fn=lambda: fr, state_tracker=tracker, attach_initial_frame=False)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="T"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="T"):
+            tr = brain.run_turn("点相邻按钮并双击", threading.Event())
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(vm.click_at.call_count, 5)
+        tracker.close()
+
+    def test_p06_ui_element_change_same_hwnd_blocks_enter(self):
+        from unittest.mock import patch
+        from live_pilot.screen_agent import WindowTargetSnapshot
+        from live_pilot.desktop_state import DesktopStateTracker
+
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa.authorize_keyboard_fn = None
+        snap = WindowTargetSnapshot(hwnd=123, pid=456, title="Dual", cls="Chrome", exe_name="chrome.exe", app_category="browser", display_app_name="Chrome", client_rect_screen=(0, 0, 1200, 800), window_rect=(0, 0, 1200, 800), dpi=96)
+        sa._current_target_snapshot = Mock(return_value=snap)
+        sa.executor.type_text.return_value = Mock(ok=True, delivery="keyboard_sendinput", reason="")
+        enter_mock = Mock()
+        sa.run_command.side_effect = enter_mock
+        uia = Mock()
+        uia.focused_element_identity.side_effect = ["input_A", "input_A", "input_B"]
+        tracker = DesktopStateTracker()
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=uia, grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=Mock(), state_tracker=tracker)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 123, "focus_hwnd": 111, "caret_hwnd": 111}):
+            res = reg.execute("type_and_enter", {"text": "hello", "submit": True}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "focus_changed")
+        self.assertEqual(enter_mock.call_count, 0)
+        tracker.close()
+
+
+class MasterP07ToP4Tests(unittest.TestCase):
+    """Comprehensive tests covering P0.7 bounded recovery, real UIA identity, P3 self-check, P1 VAD, P2 AA, and P4 dedup."""
+
+    def test_p07_bounded_recovery_terminates_without_hitting_max_steps(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        fr = ScreenFrame(image=Image.new("RGB", (640, 400), (240, 240, 240)), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+        sa.capture_fn.return_value = fr
+        grounder = Mock()
+        grounder.ocr.recognize.return_value = {"ok": True, "width": 640, "height": 400, "lines": []}
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(300, 125), target_hwnd=1001, yielded=False, error="")
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=grounder, recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker)
+
+        # Replay a stubborn model attempting 20 identical blind clicks at (300, 125)
+        llm = Mock()
+        llm.model = "mock"
+        llm.supports_vision = True
+        llm.chat_with_tools.side_effect = [
+            ([{"id": f"k{i}", "function": {"name": "click_at", "arguments": {"x": 300, "y": 125}}}], "", {"wall_ms": 2})
+            for i in range(20)
+        ]
+        brain = AgentBrain(
+            registry=reg,
+            app_index=idx,
+            llm_client=llm,
+            capture_fn=lambda: fr,
+            state_tracker=tracker,
+            base_max_calls=28,
+            hard_max_calls=35,
+            attach_initial_frame=False,
+        )
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="Earth"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="Earth"):
+            tr = brain.run_turn("点击卡死位置", threading.Event())
+
+        self.assertEqual(tr.status, "stopped")
+        self.assertEqual(tr.termination_reason, "blocked_target_no_progress")
+        self.assertLess(len(tr.steps), 10)  # Stopped cleanly well before max_tool_calls=28!
+        self.assertEqual(vm.click_at.call_count, 2)  # Only 2 real clicks executed!
+        tracker.close()
+
+    def test_p3_loopback_self_check_and_uipi_diag(self):
+        from live_pilot.input_monitor import diagnose_uipi_error, run_loopback_self_check
+        rep = run_loopback_self_check()
+        self.assertTrue(rep["ok"])
+        self.assertTrue(rep["negative_origin_roundtrip_ok"])
+        self.assertFalse(rep["self_test_moved_cursor"])
+        diag = diagnose_uipi_error(0, 0)
+        self.assertFalse(diag["blocked"])
+
+    def test_p2_aa_render_cursor_and_annotation_rgba(self):
+        from live_pilot.aa_overlay import render_aa_annotation_rgba, render_aa_cursor_rgba
+        from live_pilot.drawing_annotations import build_hand_drawn_ellipse_points
+
+        img, hot = render_aa_cursor_rgba(angle_rad=0.2, scale=1.2, click_ring_prog=0.5, ss=4)
+        self.assertEqual(img.mode, "RGBA")
+        self.assertGreater(hot[0], 0)
+        pts = build_hand_drawn_ellipse_points(20, 20, 120, 70)
+        ann, orig = render_aa_annotation_rgba(pts, color_hex="#F0543E", width=4.0, ss=2)
+        self.assertIsNotNone(ann)
+        self.assertEqual(ann.mode, "RGBA")
+        self.assertIsInstance(orig[0], int)
+
+    def test_p4_deduplicates_model_calls_by_request_id(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("analyze_logs", r"E:\live-pilot\tools\analyze_logs.py")
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        events = [
+            {"ts": "2026-12-27T20:00:00", "turn_id": "t1", "event": "user_input", "data": {"utterance": "x"}},
+            {"ts": "2026-12-27T20:00:01", "turn_id": "t1", "event": "model_call", "data": {"request_id": "1:1", "step": 1, "llm_ms": 500, "prompt_tokens": 1000, "tool_calls_count": 1, "tool_names": ["wait_for_change"], "reused_conn": True}},
+            {"ts": "2026-12-27T20:00:01", "turn_id": "t1", "event": "model_call", "data": {"request_id": "1:1", "step": 1, "llm_ms": 500, "prompt_tokens": 1000, "tool_calls_count": 1, "tool_names": ["wait_for_change"], "reused_conn": True}},
+            {"ts": "2026-12-27T20:00:02", "turn_id": "t1", "event": "tool_call", "data": {"step": 1, "tool": "wait_for_change", "ok": True, "exec_ms": 800}},
+            {"ts": "2026-12-27T20:00:02", "turn_id": "t1", "event": "tool_skipped", "data": {"step": 1, "tool": "press_key"}},
+            {"ts": "2026-12-27T20:00:03", "turn_id": "t1", "event": "turn_end", "data": {"status": "completed", "steps_count": 1, "elapsed_ms": 3000}},
+        ]
+        s = mod.summarize_events(events)
+        self.assertEqual(s["total_model_calls"], 1)  # Deduplicated!
+        self.assertEqual(s["total_llm_ms"], 500.0)
+        self.assertEqual(s["wfc_count"], 1)
+        self.assertEqual(s["wfc_llm_ms"], 500.0)
+        self.assertEqual(s["skipped_events"], 1)
+        self.assertEqual(s["keep_alive_reused"], 1)
+
+
+class P08ReviewFixRegressionTests(unittest.TestCase):
+    """Regressions for Codex review findings A, B, C, D."""
+
+    def test_p4_cross_turn_same_request_id_not_collapsed(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("analyze_logs", r"E:\live-pilot\tools\analyze_logs.py")
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        # Deliberately reversed order + duplicate in t1 + same request_id "1:1" in t2 + legacy missing request_id in t3
+        events = [
+            {"ts": "2026-12-27T21:00:05", "session_id": "s1", "turn_id": "t2", "event": "turn_end", "data": {"status": "completed", "verified_success": True, "elapsed_ms": 2000}},
+            {"ts": "2026-12-27T21:00:04", "session_id": "s1", "turn_id": "t2", "event": "model_call", "data": {"request_id": "1:1", "step": 1, "llm_ms": 400, "prompt_tokens": 900, "tool_names": ["reply_user"], "reused_conn": True}},
+            {"ts": "2026-12-27T21:00:03", "session_id": "s1", "turn_id": "t2", "event": "user_input", "data": {"utterance": "b"}},
+            {"ts": "2026-12-27T21:00:02", "session_id": "s1", "turn_id": "t1", "event": "turn_end", "data": {"status": "completed", "verified_success": False, "elapsed_ms": 3000}},
+            {"ts": "2026-12-27T21:00:01", "session_id": "s1", "turn_id": "t1", "event": "model_call", "data": {"request_id": "1:1", "step": 1, "llm_ms": 500, "prompt_tokens": 1000, "tool_names": ["wait_for_change"], "reused_conn": False}},
+            {"ts": "2026-12-27T21:00:01", "session_id": "s1", "turn_id": "t1", "event": "model_call", "data": {"request_id": "1:1", "step": 1, "llm_ms": 500, "prompt_tokens": 1000, "tool_names": ["wait_for_change"], "reused_conn": False}},
+            {"ts": "2026-12-27T21:00:00", "session_id": "s1", "turn_id": "t1", "event": "user_input", "data": {"utterance": "a"}},
+            # Legacy log missing request_id
+            {"ts": "2026-12-27T21:00:10", "session_id": "s1", "turn_id": "t3", "event": "model_call", "data": {"step": 1, "llm_ms": 300, "prompt_tokens": 500, "tool_names": ["observe_screen"]}},
+            {"ts": "2026-12-27T21:00:11", "session_id": "s1", "turn_id": "t3", "event": "turn_end", "data": {"status": "completed", "elapsed_ms": 1000}},
+        ]
+        s = mod.summarize_events(events)
+        self.assertEqual(s["total_model_calls"], 3)
+        self.assertEqual(s["total_llm_ms"], 1200.0)
+        self.assertEqual(s["total_prompt_tokens"], 2400)
+        self.assertEqual(s["keep_alive_reused"], 1)
+        self.assertEqual(s["completed_turns"], 3)
+        self.assertEqual(s["verified_passed_turns"], 1)
+        self.assertEqual(s["unverified_completed_turns"], 2)
+        self.assertEqual(sum(pt["llm_ms"] for pt in s["per_turn"].values()), s["total_llm_ms"])
+
+    def test_a_uia_focused_write_blocks_wrong_target_chars_and_enter(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa._current_target_snapshot.return_value = SimpleNamespace(hwnd=1001, pid=10, cls="Chrome_WidgetWin_1", exe_name="chrome.exe")
+        sa.authorize_keyboard_fn = lambda *_a: True
+        sa.gate = Mock(frozen=False)
+        sa.executor = Mock()
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(200, 200), target_hwnd=1001, yielded=False, error="")
+
+        # Simulate JS switching focus A -> B DURING SetValue (A gets full text, B gets 0 chars, Enter blocked!)
+        id_a = {"ok": True, "pid": 10, "hwnd": 0, "runtime_id": "42.99.4.1.7", "control_type": "ControlType.Edit", "automation_id": "inA", "is_password": False, "editable": True, "has_value_pattern": True, "identity": "pid:10|hwnd:0|rt:42.99.4.1.7|ct:ControlType.Edit|aid:inA"}
+        id_b = {"ok": True, "pid": 10, "hwnd": 0, "runtime_id": "42.99.4.1.12", "control_type": "ControlType.Edit", "automation_id": "inB", "is_password": False, "editable": True, "has_value_pattern": True, "identity": "pid:10|hwnd:0|rt:42.99.4.1.12|ct:ControlType.Edit|aid:inB"}
+        uia = Mock()
+        seq = [id_a, id_a, id_b, id_b]
+        uia.focused_element_info.side_effect = lambda: seq.pop(0) if seq else id_b
+        uia.set_focused_value.return_value = {"ok": False, "status": "focus_changed", "method": "UIA.FocusedValuePattern", "verified": True, "focus_changed": True, "after_identity": id_b["identity"]}
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=uia, grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=vm)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "caret_hwnd": 0}):
+            res = reg.execute("click_and_type", {"x": 200, "y": 200, "text": "HELLO_WORLD", "submit": True}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertFalse(res.data.get("submitted"))
+        self.assertEqual(res.data.get("wrong_target_chars"), 0)
+        # MUST NOT fall back to global SendInput!
+        sa.executor.type_text.assert_not_called()
+        sa.run_command.assert_not_called()
+
+    def test_a_runtime_id_rebuild_same_aid_still_rejected(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa._current_target_snapshot.return_value = SimpleNamespace(hwnd=1001, pid=10, cls="Chrome_WidgetWin_1", exe_name="chrome.exe")
+        sa.executor = Mock()
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(200, 200), target_hwnd=1001, yielded=False, error="")
+        id_1 = {"ok": True, "pid": 10, "hwnd": 0, "runtime_id": "42.99.4.1.7", "control_type": "ControlType.Edit", "automation_id": "searchBox", "is_password": False, "editable": True, "has_value_pattern": True, "identity": "pid:10|hwnd:0|rt:42.99.4.1.7|ct:ControlType.Edit|aid:searchBox"}
+        id_2 = {"ok": True, "pid": 10, "hwnd": 0, "runtime_id": "42.99.4.1.99", "control_type": "ControlType.Edit", "automation_id": "searchBox", "is_password": False, "editable": True, "has_value_pattern": True, "identity": "pid:10|hwnd:0|rt:42.99.4.1.99|ct:ControlType.Edit|aid:searchBox"}
+        uia = Mock()
+        seq = [id_1, id_2, id_2]
+        uia.focused_element_info.side_effect = lambda: seq.pop(0) if seq else id_2
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=uia, grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=vm)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "caret_hwnd": 0}):
+            res = reg.execute("click_and_type", {"x": 200, "y": 200, "text": "ABC", "submit": True}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "focus_changed")
+        self.assertFalse(res.data.get("submitted"))
+        uia.set_focused_value.assert_not_called()
+
+    def test_a_completion_guard_blocks_loading_for_reply_user_and_direct_reply(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        tracker = DesktopStateTracker()
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock(); sa.active_target = None
+        fr = ScreenFrame(image=Image.new("RGB", (640, 400), (240, 240, 240)), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+        tracker.observe_and_cache(
+            fr, fg_hwnd=1001, focus_hwnd=1001, fg_title="Earth", include_ocr=True,
+            ocr_fn=lambda _b: {"ok": True, "width": 640, "height": 400, "lines": [{"text": "正在加载...", "bbox": [10, 10, 100, 30]}]},
+            extract_fn=lambda _o, **_kw: [{"text": "正在加载...", "xy": [50, 20], "bbox": [10, 10, 100, 30]}],
+            prepare_vlm_jpeg=False, source="test",
+        )
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [], state_tracker=tracker)
+
+        # 1. reply_user while OCR shows "正在加载..."
+        llm1 = Mock(); llm1.model = "mock"; llm1.supports_vision = True
+        llm1.chat_with_tools.side_effect = [
+            ([{"id": "1", "function": {"name": "press_key", "arguments": {"key": "Enter"}}}], "", {"wall_ms": 1}),
+            ([{"id": "2", "function": {"name": "reply_user", "arguments": {"message": "已完成定位。"}}}], "", {"wall_ms": 1}),
+            ([{"id": "3", "function": {"name": "reply_user", "arguments": {"message": "已完成定位。"}}}], "", {"wall_ms": 1}),
+        ]
+        sa.run_command.return_value = Mock(status="hotkey", verified=True, delivery="kbd", message="", target_hwnd=1001, target_pid=1, termination_reason="")
+        b1 = AgentBrain(registry=reg, app_index=idx, llm_client=llm1, capture_fn=lambda: fr, state_tracker=tracker, attach_initial_frame=False, auto_observe_after_action=False)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            tr1 = b1.run_turn("search", threading.Event())
+        self.assertEqual(tr1.status, "unverified")
+        self.assertFalse(tr1.verification.get("verified_success"))
+        self.assertIn("screen_still_loading", tr1.verification.get("uncertain_reasons", []))
+
+        # 2. direct_reply while OCR shows "正在加载..."
+        llm2 = Mock(); llm2.model = "mock"; llm2.supports_vision = True
+        llm2.chat_with_tools.side_effect = [
+            ([{"id": "1", "function": {"name": "press_key", "arguments": {"key": "Enter"}}}], "", {"wall_ms": 1}),
+            ([], "已完成搜索。", {"wall_ms": 1}),
+            ([], "已完成搜索。", {"wall_ms": 1}),
+        ]
+        b2 = AgentBrain(registry=reg, app_index=idx, llm_client=llm2, capture_fn=lambda: fr, state_tracker=tracker, attach_initial_frame=False, auto_observe_after_action=False)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "fg_pid": 1}):
+            tr2 = b2.run_turn("search2", threading.Event())
+        self.assertEqual(tr2.status, "unverified")
+        self.assertFalse(tr2.verification.get("verified_success"))
+        tracker.close()
+
+    def test_p1_auto_prefers_sensevoice_and_vad_adapts_threshold(self):
+        import numpy as np
+        from live_pilot.asr_engine import LocalASREngine, available_asr_backends
+        from live_pilot.assistant_local import MicVad
+        avail = available_asr_backends()
+        if "sensevoice" in avail:
+            eng = LocalASREngine(backend="auto")
+            self.assertEqual(eng.backend, "sensevoice")
+        vad = MicVad(hangover_ms=640, start_ms=64)
+        vad.reset()
+        vad.feed(np.zeros(16000, dtype="<i2").tobytes())
+        d_sil = vad.last_vad_stats["effective_speech_dbfs"]
+        rng = np.random.default_rng(1)
+        vad.feed(rng.normal(0.0, 900.0, size=16000).clip(-32768, 32767).astype("<i2").tobytes())
+        d_loud = vad.last_vad_stats["effective_speech_dbfs"]
+        self.assertGreater(d_loud, d_sil)
+
+    def test_p3_loopback_self_check_honest_branches(self):
+        from live_pilot.input_monitor import PhysicalInputMonitor, diagnose_uipi_error, run_loopback_self_check
+        mon = PhysicalInputMonitor(install_hooks=False)
+        mon.start()
+        try:
+            r_un = run_loopback_self_check(mon)
+            self.assertTrue(r_un["geometry_ok"])
+            self.assertEqual(r_un["real_loopback_status"], "unmeasured")
+            r_ok = run_loopback_self_check(mon, loopback_probe_fn=lambda tag: {"echoed_extra_info": tag, "receipt_ok": True})
+            self.assertEqual(r_ok["real_loopback_status"], "verified")
+            r_mm = run_loopback_self_check(mon, loopback_probe_fn=lambda tag: {"echoed_extra_info": tag ^ 1, "receipt_ok": True})
+            self.assertEqual(r_mm["real_loopback_status"], "tag_mismatch")
+            self.assertFalse(r_mm["ok"])
+            r_to = run_loopback_self_check(mon, loopback_probe_fn=lambda _t: {"timed_out": True})
+            self.assertEqual(r_to["real_loopback_status"], "timeout")
+            self.assertFalse(r_to["ok"])
+            r_ex = run_loopback_self_check(mon, loopback_probe_fn=lambda _t: (_ for _ in ()).throw(RuntimeError("x")))
+            self.assertEqual(r_ex["real_loopback_status"], "failed")
+            self.assertFalse(r_ex["ok"])
+            self.assertIn("blocked", diagnose_uipi_error(0, 0))
+        finally:
+            mon.stop()
+
+    def test_cloud_only_none_local_model_never_crashes_icon_lookup(self):
+        from PIL import Image
+        from live_pilot.screen_agent import ScreenAgent, ScreenFrame
+        g = Mock()
+        g.ocr.recognize.return_value = {"ok": True, "width": 640, "height": 400, "lines": []}
+        fr = ScreenFrame(image=Image.new("RGB", (640, 400), (255, 255, 255)), jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+        sa = ScreenAgent(grounder=g, model=None, executor=Mock(), uia=Mock(), gate=Mock(frozen=False), capture_fn=lambda: fr)
+        self.assertEqual(sa._locate_target("不存在的文字", fr, threading.Event(), allow_vlm=True), [])
+
+
+class P09FinalReviewRegressionTests(unittest.TestCase):
+    """Regressions for Codex P0.8 final review items (canvas spatial binding, no-UIA block, settled-wait completion)."""
+
+    def test_canvas_unrelated_edit_outside_click_bounds_blocked(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa._current_target_snapshot.return_value = SimpleNamespace(hwnd=1001, pid=10, cls="Chrome_WidgetWin_1", exe_name="chrome.exe")
+        sa.authorize_keyboard_fn = lambda *_a: True
+        sa.gate = Mock(frozen=False)
+        sa.executor = Mock()
+        def _fake_type(text, **kw):
+            # Trigger per-chunk check after char 1 when unrelated input steals focus!
+            fn = kw.get("recipient_check_fn")
+            if callable(fn):
+                ok_r, why_r = fn()
+                if not ok_r:
+                    return SimpleNamespace(ok=False, delivery="keyboard_sendinput", reason=why_r, partial=True, chars_sent=1)
+            return SimpleNamespace(ok=True, delivery="keyboard_sendinput", reason="", partial=False, chars_sent=len(text))
+        sa.executor.type_text.side_effect = _fake_type
+        vm = Mock()
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(320, 460), target_hwnd=1001, yielded=False, error="")
+
+        canvas_info = {"ok": True, "pid": 10, "hwnd": 0, "runtime_id": "42.99.4.1.1", "control_type": "ControlType.Group", "automation_id": "", "is_password": False, "editable": False, "has_value_pattern": False, "bounds": [60, 300, 900, 600], "identity": "pid:10|hwnd:0|rt:42.99.4.1.1|ct:ControlType.Group|aid:"}
+        unrelated_edit = {"ok": True, "pid": 10, "hwnd": 0, "runtime_id": "42.99.4.1.99", "control_type": "ControlType.Edit", "automation_id": "otherInput", "is_password": False, "editable": True, "has_value_pattern": True, "bounds": [1350, 800, 1890, 860], "identity": "pid:10|hwnd:0|rt:42.99.4.1.99|ct:ControlType.Edit|aid:otherInput"}
+        uia = Mock()
+        seq = [canvas_info, canvas_info, unrelated_edit, unrelated_edit]
+        uia.focused_element_info.side_effect = lambda: seq.pop(0) if seq else unrelated_edit
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=uia, grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=vm)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "caret_hwnd": 0}):
+            res = reg.execute("click_and_type", {"x": 320, "y": 460, "text": "TEST", "submit": True}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertFalse(res.data.get("submitted"))
+
+    def test_no_uia_identity_refuses_blind_sendinput(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa = Mock()
+        sa.active_target = None
+        sa._current_target_snapshot.return_value = SimpleNamespace(hwnd=1001, pid=10, cls="Chrome_WidgetWin_1", exe_name="chrome.exe")
+        sa.executor = Mock()
+        uia = Mock()
+        uia.focused_element_info.return_value = {"ok": False, "error": "no_focused_element"}
+        reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=uia, grounder=Mock(), recent_actions_getter=lambda: [], visual_mouse=Mock())
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 1001, "focus_hwnd": 1001, "caret_hwnd": 0}):
+            res = reg.execute("type_text", {"text": "SECRET", "as_draft": False}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "recipient_unverifiable")
+        sa.executor.type_text.assert_not_called()
+
+    def test_settled_trailing_no_change_vs_moving_spinner(self):
+        from PIL import Image
+        from live_pilot.agent_brain import AgentTurnTrace
+        from live_pilot.desktop_state import DesktopStateTracker
+        from live_pilot.screen_agent import ScreenFrame
+
+        # Case 1: Settled card (post-submit changed, >=12 OCR items, no loading, static recheck) -> PASS!
+        tracker = DesktopStateTracker()
+        img0 = Image.new("RGB", (640, 400), (240, 240, 240))
+        fr0 = ScreenFrame(image=img0, jpeg_bytes=b"j", vlm_jpeg_bytes=b"v", width=640, height=400)
+        lines = [{"text": f"card_item_{i}", "bbox": [10, 10 + i * 10, 120, 20 + i * 10]} for i in range(16)]
+        tracker.observe_and_cache(
+            fr0, fg_hwnd=1001, focus_hwnd=1001, fg_title="Earth", include_ocr=True,
+            ocr_fn=lambda _b: {"ok": True, "width": 640, "height": 400, "lines": lines},
+            extract_fn=lambda o, **_kw: [{"text": x["text"], "xy": [50, 20], "bbox": x["bbox"]} for x in o["lines"]],
+            prepare_vlm_jpeg=False, source="test",
+        )
+        reg = build_default_tool_registry(app_index=AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: []), screen_agent=Mock(), uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [], state_tracker=tracker)
+        b_ok = AgentBrain(registry=reg, app_index=AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: []), llm_client=Mock(model="m"), capture_fn=lambda: fr0, state_tracker=tracker)
+        tr = AgentTurnTrace(utterance="q", model="m")
+        tr.steps = [
+            {"tool": "click_and_type", "ok": True, "verified": True, "args": {"submit": True}},
+            {"tool": "wait_for_change", "ok": True, "verified": False, "status": "no_change"},
+        ]
+        tr.stage_diag = {"post_submit_auto_changed": True}
+        v_ok = b_ok._evaluate_completion_claim(tr, "已完成定位。", requires_reobserve_after_abort=False, last_frame_stable=True)
+        self.assertTrue(v_ok["verified_success"])
+        self.assertEqual(v_ok["verification_reason"], "settled_after_post_submit_change")
+
+        # Case 2: Re-check sees moving spinner (frame changed!) -> STILL REJECTED!
+        img_move = Image.new("RGB", (640, 400), (20, 40, 120))
+        fr_move = ScreenFrame(image=img_move, jpeg_bytes=b"j2", vlm_jpeg_bytes=b"v2", width=640, height=400)
+        b_mv = AgentBrain(registry=reg, app_index=AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: []), llm_client=Mock(model="m"), capture_fn=lambda: fr_move, state_tracker=tracker)
+        v_mv = b_mv._evaluate_completion_claim(tr, "已完成定位。", requires_reobserve_after_abort=False, last_frame_stable=True)
+        self.assertFalse(v_mv["verified_success"])
+        tracker.close()
 
 
 if __name__ == "__main__":

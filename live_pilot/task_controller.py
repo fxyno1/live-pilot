@@ -867,13 +867,19 @@ class UnifiedInputSubmitter:
         chunk_size: int = 6,
         chunk_delay_s: float = 0.02,
         on_chunk_sent: Optional[Callable[[int, int], None]] = None,
+        recipient_check_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> Tuple[bool, int, str]:
-        """Send Unicode text in small chunks, checking cancel/idle/focus between every chunk."""
+        """Send Unicode text in small chunks, checking cancel/idle/focus/recipient between every chunk."""
         clean = (text or "").replace("\r\n", "\n")
         sent_chars = 0
-        for i in range(0, len(clean), max(1, chunk_size)):
+        eff_chunk = max(1, int(chunk_size))
+        for i in range(0, len(clean), eff_chunk):
             check(token)
-            part = clean[i : i + chunk_size]
+            if recipient_check_fn is not None:
+                ok_rec, why_rec = recipient_check_fn()
+                if not ok_rec:
+                    return False, sent_chars, f"not_sent:{why_rec}"
+            part = clean[i : i + eff_chunk]
             evts: List[_INPUT] = []
             for ch in part:
                 if ch == "\n":
@@ -897,7 +903,7 @@ class UnifiedInputSubmitter:
             sent_chars += len(part)
             if on_chunk_sent:
                 on_chunk_sent(sent_chars, len(clean))
-            if i + chunk_size < len(clean):
+            if i + eff_chunk < len(clean):
                 token.wait(chunk_delay_s)
         return True, sent_chars, ""
 

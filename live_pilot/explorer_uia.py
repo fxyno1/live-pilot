@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .doc_actions import ExplorerItem
 
 _WORKER_PS_PATH = Path(__file__).with_name("explorer_uia_worker.ps1")
-_READ_ONLY_CMDS = frozenset({"inspect_explorer", "uia_inspect_window", "uia_find_text"})
+_READ_ONLY_CMDS = frozenset({"inspect_explorer", "uia_inspect_window", "uia_find_text", "uia_focused_element_identity"})
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,24 @@ class ExplorerUiaWorker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self.total_query_ms: float = 0.0
+        self.total_query_count: int = 0
+
+    def reset_perf_counters(self) -> None:
+        with self._lock:
+            self.total_query_ms = 0.0
+            self.total_query_count = 0
+
+    def perf_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "uia_query_count": int(self.total_query_count),
+                "uia_query_ms": round(float(self.total_query_ms), 1),
+            }
+
+    def warmup(self) -> None:
+        with self._lock:
+            self._ensure_started_locked()
 
     def _ensure_started_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -101,39 +119,45 @@ class ExplorerUiaWorker:
         return str(item or "")
 
     def call(self, payload: Dict[str, Any], *, timeout_s: float = 8.0) -> Dict[str, Any]:
+        import time as _time
         cmd = str(payload.get("cmd", ""))
         is_read_only = cmd in _READ_ONLY_CMDS
         max_attempts = 2 if is_read_only else 1
         req_line = json.dumps(payload, ensure_ascii=False) + "\n"
+        t_q0 = _time.perf_counter()
         with self._lock:
-            for attempt in range(max_attempts):
-                self._ensure_started_locked()
-                assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-                proc = self._proc
-                wrote = False
-                try:
-                    proc.stdin.write(req_line)
-                    proc.stdin.flush()
-                    wrote = True
-                    resp_line = self._read_line_with_timeout(proc, timeout_s)
-                    if not resp_line:
-                        raise RuntimeError("UIA/Explorer worker closed stdout")
-                    return json.loads(resp_line)
-                except TimeoutError:
-                    self._close_locked()
-                    if is_read_only:
-                        if attempt + 1 < max_attempts:
+            try:
+                for attempt in range(max_attempts):
+                    self._ensure_started_locked()
+                    assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                    proc = self._proc
+                    wrote = False
+                    try:
+                        proc.stdin.write(req_line)
+                        proc.stdin.flush()
+                        wrote = True
+                        resp_line = self._read_line_with_timeout(proc, timeout_s)
+                        if not resp_line:
+                            raise RuntimeError("UIA/Explorer worker closed stdout")
+                        return json.loads(resp_line)
+                    except TimeoutError:
+                        self._close_locked()
+                        if is_read_only:
+                            if attempt + 1 < max_attempts:
+                                continue
+                            return {"ok": False, "error": "uia_worker_timeout"}
+                        # NEVER retry a mutating UIA operation whose outcome is unknown!
+                        return {"ok": False, "error": "uia_worker_timeout", "outcome_unknown": wrote}
+                    except Exception as exc:
+                        self._close_locked()
+                        if is_read_only and attempt + 1 < max_attempts:
                             continue
-                        return {"ok": False, "error": "uia_worker_timeout"}
-                    # NEVER retry a mutating UIA operation whose outcome is unknown!
-                    return {"ok": False, "error": "uia_worker_timeout", "outcome_unknown": wrote}
-                except Exception as exc:
-                    self._close_locked()
-                    if is_read_only and attempt + 1 < max_attempts:
-                        continue
-                    if not is_read_only and wrote:
-                        return {"ok": False, "error": "uia_worker_unknown", "outcome_unknown": True, "detail": str(exc)[:160]}
-                    raise
+                        if not is_read_only and wrote:
+                            return {"ok": False, "error": "uia_worker_unknown", "outcome_unknown": True, "detail": str(exc)[:160]}
+                        raise
+            finally:
+                self.total_query_count += 1
+                self.total_query_ms += (_time.perf_counter() - t_q0) * 1000.0
         raise RuntimeError("UIA/Explorer worker unreachable")
 
     @staticmethod
@@ -245,6 +269,53 @@ class ExplorerUiaWorker:
             expected_class=expected_class,
             expected_exe=expected_exe,
         ))
+
+    def focused_element_info(self, *, timeout_s: float = 1.2) -> Dict[str, Any]:
+        """Return stable UIA identity metadata for the currently focused control (never reads values/titles)."""
+        try:
+            res = self.call({"cmd": "uia_focused_element_identity"}, timeout_s=max(0.5, float(timeout_s)))
+            return res if isinstance(res, dict) else {"ok": False, "error": "invalid_response"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:120]}
+
+    def focused_element_identity(self, *, timeout_s: float = 1.2) -> str:
+        """Return a stable non-value identity string for the focused UIA control, or '' if unavailable."""
+        info = self.focused_element_info(timeout_s=timeout_s)
+        if not info.get("ok"):
+            return ""
+        return str(info.get("identity") or "").strip()[:160]
+
+    def set_focused_value(
+        self,
+        value: str,
+        *,
+        expected_identity: str = "",
+        expected_runtime_id: str = "",
+        expected_automation_id: str = "",
+        expected_pid: int = 0,
+        clear_first: bool = True,
+        no_overwrite: bool = False,
+        timeout_s: float = 2.0,
+    ) -> Dict[str, Any]:
+        """Directly write `value` into the EXACT verified focused UIA element via ValuePattern.SetValue.
+
+        Unlike global SendInput, ValuePattern.SetValue is bound to that single element COM reference,
+        so even if page JS shifts focus inside an `input` event callback, ZERO characters spill to box B!
+        Never retried automatically because it is mutating.
+        """
+        return self.call(
+            {
+                "cmd": "uia_set_focused_value",
+                "value": str(value),
+                "expected_identity": str(expected_identity or ""),
+                "expected_runtime_id": str(expected_runtime_id or ""),
+                "expected_automation_id": str(expected_automation_id or ""),
+                "expected_pid": int(expected_pid or 0),
+                "clear_first": bool(clear_first),
+                "no_overwrite": bool(no_overwrite),
+            },
+            timeout_s=max(1.0, float(timeout_s)),
+        )
 
     def _close_locked(self) -> None:
         proc = self._proc

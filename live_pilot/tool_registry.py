@@ -37,6 +37,7 @@ from .app_index import (
 # Streamlined high-separation Skydive-style visual-first tool subset (default for AgentBrain).
 CORE_TOOL_NAMES: Tuple[str, ...] = (
     "observe_screen",
+    "wait_for_change",
     "list_windows",
     "inspect_window",
     "locate_element",
@@ -48,6 +49,7 @@ CORE_TOOL_NAMES: Tuple[str, ...] = (
     "minimize_window",
     "close_window",
     "click_at",
+    "click_and_type",
     "click",
     "double_click",
     "right_click",
@@ -56,6 +58,7 @@ CORE_TOOL_NAMES: Tuple[str, ...] = (
     "draw_annotation",
     "clear_annotations",
     "type_text",
+    "type_and_enter",
     "press_key",
     "hotkey",
     "search_files",
@@ -193,6 +196,18 @@ class ToolRegistry:
         ok, err, args = _validate_args(spec.parameters, raw_args)
         if not ok:
             return ToolResult(False, "invalid_args", error=err)
+        if name in ("click_at", "click_and_type"):
+            from .visual_targets import resolve_click
+            basis = getattr(getattr(self, "state_tracker", None), "last_observed", None)
+            has_explicit_basis = ("target_ref" in args or "space" in args or not {"x", "y"} <= args.keys())
+            if basis is not None or has_explicit_basis:
+                try:
+                    args = resolve_click(basis, args, typing=name == "click_and_type")
+                except ValueError as exc:
+                    return ToolResult(False, "input_nack", data={"reason": str(exc)}, error="无有效坐标或目标编号，请重新观察")
+                if basis is not None and has_explicit_basis:
+                    args.setdefault("expected_frame_id", basis.frame_id)
+                    args.setdefault("expected_state_revision", basis.state_revision)
         try:
             res = spec.handler(args, token)
             return res
@@ -250,9 +265,17 @@ def build_default_tool_registry(
     on_draw: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_clear_annotations: Optional[Callable[[], None]] = None,
     cloud_vision_getter: Optional[Callable[[], Any]] = None,
+    state_tracker: Optional[Any] = None,
 ) -> ToolRegistry:
     """Register all 5 general desktop-control domains into a unified `ToolRegistry`."""
     reg = ToolRegistry()
+    if state_tracker is None:
+        from .desktop_state import DesktopStateTracker
+        state_tracker = DesktopStateTracker()
+    # Attach tracker & OCR handle on registry so AgentBrain can share same-frame cache & auto-OCR!
+    reg.state_tracker = state_tracker  # type: ignore[attr-defined]
+    reg.ocr_grounder = getattr(grounder, "ocr", None)  # type: ignore[attr-defined]
+    reg.uia = uia  # type: ignore[attr-defined]
 
     def _locate_icon_norm_xy(desc: str, jpeg_bytes: bytes, token: Any) -> Tuple[Tuple[int, int], str]:
         """Prefer active cloud VLM (`supports_vision=True`) for fast zero-VRAM icon grounding; fall back to local qwen3-vl."""
@@ -264,6 +287,8 @@ def build_default_tool_registry(
             except Exception as exc:
                 if type(exc).__name__ == "Cancelled":
                     raise
+        if getattr(screen_agent, "model", None) is None:
+            raise RuntimeError("local_vlm_unavailable")
         xy_local = screen_agent.model.icon(desc, jpeg_bytes, token)
         return xy_local, "local_vlm"
 
@@ -314,31 +339,42 @@ def build_default_tool_registry(
         on_status("正在查看屏幕")
         wins = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
         frame = screen_agent.capture_fn()
-        lines_txt: List[str] = []
-        elements: List[Dict[str, Any]] = []
-        if args.get("include_ocr", True):
-            ocr_res = grounder.ocr.recognize(frame.jpeg_bytes)
-            if ocr_res.get("ok"):
-                from .visual_mouse import extract_ocr_elements_with_xy
-                elements = extract_ocr_elements_with_xy(
-                    ocr_res,
-                    origin_x=getattr(frame, "origin_x", 0),
-                    origin_y=getattr(frame, "origin_y", 0),
-                    limit=42,
-                    frame_width=frame.width,
-                    frame_height=frame.height,
-                )
-                lines_txt = [e["text"] for e in elements[:36]]
         fg = get_foreground_focus_info()
-        fg_win = next((w for w in wins if int(w.hwnd) == int(fg.get("fg_hwnd") or 0)), None)
+        fg_hwnd = int(fg.get("fg_hwnd") or 0)
+        focus_hwnd = int(fg.get("focus_hwnd") or 0)
+        fg_win = next((w for w in wins if int(w.hwnd) == fg_hwnd), None)
+        fg_title = fg_win.title[:80] if fg_win else ""
+        include_ocr = bool(args.get("include_ocr", True))
+
+        from .visual_mouse import extract_ocr_elements_with_xy
+        rec, obs_meta = state_tracker.observe_and_cache(
+            frame,
+            fg_hwnd=fg_hwnd,
+            focus_hwnd=focus_hwnd,
+            fg_title=fg_title,
+            include_ocr=include_ocr,
+            ocr_fn=grounder.ocr.recognize,
+            extract_fn=extract_ocr_elements_with_xy,
+            prepare_vlm_jpeg=True,
+        )
+        elements = list(rec.ocr_elements or [])
+        lines_txt = list(rec.ocr_lines or [])
         cur = getattr(screen_agent, "active_target", None)
         return ToolResult(
             True,
             "observed",
             verified=True,
             data={
+                "frame_id": rec.frame_id,
+                "state_revision": rec.state_revision,
+                "ocr_cache_hit": obs_meta["ocr_cache_hit"],
+                "ocr_source_frame_id": obs_meta["ocr_source_frame_id"],
+                "ocr_age_ms": obs_meta["ocr_age_ms"],
+                "ocr_miss_reason": obs_meta["ocr_miss_reason"],
+                "ocr_ms": obs_meta["ocr_ms"],
+                "vlm_encode_ms": obs_meta["vlm_encode_ms"],
                 "screen_size": [frame.width, frame.height],
-                "foreground": {"hwnd": fg_win.hwnd, "app": fg_win.display_app_name, "title": fg_win.title[:56]} if fg_win else {"hwnd": fg.get("fg_hwnd", 0)},
+                "foreground": {"hwnd": fg_win.hwnd, "app": fg_win.display_app_name, "title": fg_win.title[:56]} if fg_win else {"hwnd": fg_hwnd},
                 "active_target": {"hwnd": cur.hwnd, "title": cur.title[:56], "app": cur.display_app_name} if cur else None,
                 "elements": elements,
                 "text_preview": lines_txt[:24],
@@ -497,23 +533,173 @@ def build_default_tool_registry(
         return ToolResult(True, "ok", verified=True, data={"actions": recent_actions_getter()[-12:]})
 
     def _h_wait_for_change(args: Dict[str, Any], token: Any) -> ToolResult:
-        wait_ms = max(100, min(5000, int(args.get("timeout_ms") or 1200)))
-        hwnd = int(args.get("hwnd") or _active_hwnd())
-        from .screen_agent import compute_screen_diff
-        f0 = capture_window_frame(hwnd) if hwnd else screen_agent.capture_fn()
-        if f0 is None:
+        wait_ms = max(100, min(3500, int(args.get("timeout_ms") or 2000)))
+        poll_ms = max(100, min(500, int(args.get("poll_ms") or 200)))
+        expected_text = str(args.get("expected_text") or "").strip()
+        wait_title = bool(args.get("wait_for_title_change", False))
+        region = args.get("region")
+        hwnd = int(args.get("hwnd") or 0)
+        from .desktop_state import _image_to_grid_gray, compute_grid_diff, get_window_title_fast
+        from .visual_mouse import extract_ocr_elements_with_xy
+
+        def _cap_now():
+            return capture_window_frame(hwnd) if hwnd else screen_agent.capture_fn()
+
+        def _crop_if_region(img: Any) -> Any:
+            if img is None or not isinstance(region, (list, tuple)) or len(region) != 4:
+                return img
+            try:
+                iw, ih = img.size
+                x0 = max(0, min(iw - 1, int(region[0])))
+                y0 = max(0, min(ih - 1, int(region[1])))
+                x1 = max(x0 + 1, min(iw, int(region[2])))
+                y1 = max(y0 + 1, min(ih, int(region[3])))
+                return img.crop((x0, y0, x1, y1))
+            except Exception:
+                return img
+
+        on_status("正在等待画面变化")
+        t_start = time.perf_counter()
+        f0 = _cap_now()
+        if f0 is None or getattr(f0, "image", None) is None:
             return ToolResult(False, "capture_failed", error="无法获取基线画面")
-        deadline = time.perf_counter() + wait_ms / 1000.0
+        g0 = _image_to_grid_gray(_crop_if_region(getattr(f0, "image", None)))
+        fg0 = get_foreground_focus_info()
+        title0 = get_window_title_fast(int(fg0.get("fg_hwnd") or 0))
+        deadline = t_start + wait_ms / 1000.0
+        last_frame = f0
+        # Use the last model-visible frame. A page may finish while the model is thinking.
+        prev = state_tracker.last_observed
+        compare_first = bool(
+            not hwnd and not region and prev is not None and prev.grid_gray is not None
+            and prev.state_revision == state_tracker.state_revision
+            and prev.fg_hwnd and prev.fg_hwnd == int(fg0.get("fg_hwnd") or 0)
+            and getattr(prev.frame, "window_hwnd", 0) == getattr(f0, "window_hwnd", 0)
+            and all(getattr(prev, k) == getattr(f0, k, 0)
+                    for k in ("width", "height", "origin_x", "origin_y"))
+        )
+        if compare_first:
+            g0, title0 = prev.grid_gray, prev.fg_title
+        first_poll = compare_first or bool(expected_text)
+        last_ocr_check_t = float("-inf")
+        ocr_frame = ocr_res = None
+        matched_status = "no_change"
+        global_diff = 0.0
+        max_tile_diff = 0.0
+        changed_tiles = 0
+        flat_ticks = 0
+
         while time.perf_counter() < deadline:
             check(token)
-            token.wait(0.2)
-            f1 = capture_window_frame(hwnd) if hwnd else screen_agent.capture_fn()
-            if f1 is None:
-                continue
-            d = compute_screen_diff(f0.image, f1.image, window_isolated=bool(hwnd))
-            if d.responded:
-                return ToolResult(True, "changed", verified=True, data={"frac": round(d.full_frac_changed, 4), "changed_px": d.changed_pixels})
-        return ToolResult(True, "no_change", verified=False, data={"waited_ms": wait_ms})
+            if first_poll:
+                first_poll = False
+                f1, fg_now = f0, fg0
+            else:
+                token.wait(max(0, min(poll_ms / 1000.0, deadline - time.perf_counter())))
+                check(token)
+                fg_now = get_foreground_focus_info()
+                f1 = _cap_now()
+            if hwnd == 0 and fg_now.get("fg_hwnd") != fg0.get("fg_hwnd"):
+                return ToolResult(False, "focus_changed", error="等待期间窗口已切换，请重新观察")
+            title_now = get_window_title_fast(int(fg_now.get("fg_hwnd") or 0))
+            title_changed = bool(title0 and title_now and title_now != title0)
+            if f1 is None or getattr(f1, "image", None) is None:
+                return ToolResult(False, "capture_failed", error="无法获取等待后的画面")
+            last_frame = f1
+            g1 = _image_to_grid_gray(_crop_if_region(getattr(f1, "image", None)))
+            global_diff, max_tile_diff, changed_tiles = compute_grid_diff(g0, g1)
+            # Filter out tiny blinking-cursor noise (<0.5% global and <=2 tiles)
+            meaningful_visual = (global_diff >= 0.005) or (changed_tiles >= 3) or (max_tile_diff >= 0.08)
+
+            if wait_title and title_changed:
+                matched_status = "title_changed"
+                break
+            if expected_text:
+                # Only run OCR when meaningful visual change occurs (or after >= 0.8s fallback), NEVER every tick!
+                now_t = time.perf_counter()
+                if now_t - last_ocr_check_t >= (0.45 if meaningful_visual or title_changed else 0.8):
+                    ocr_frame = f1
+                    last_ocr_check_t = now_t
+                    ocr_res = grounder.ocr.recognize(f1.jpeg_bytes)
+                    if isinstance(ocr_res, dict) and ocr_res.get("ok"):
+                        joined = "\n".join(str(ln.get("text") or "") for ln in (ocr_res.get("lines") or []))
+                        if any("".join(expected_text.casefold().split()) in "".join(line.casefold().split()) for line in joined.splitlines()):
+                            matched_status = "text_appeared"
+                            break
+            elif meaningful_visual or title_changed:
+                matched_status = "title_changed" if title_changed else "changed"
+                break
+            else:
+                if global_diff < 0.003 and changed_tiles == 0:
+                    flat_ticks += 1
+                    # Early exit when page is completely static for ~1.4s (already settled before wait began)
+                    if (time.perf_counter() - t_start) >= 1.4 and flat_ticks >= 4:
+                        matched_status = "settled_unchanged"
+                        break
+                else:
+                    flat_ticks = 0
+
+        # Collapse animation bursts into one model turn. No extra OCR on intermediate frames.
+        settled = None
+        if matched_status in ("changed", "title_changed") and not expected_text and not wait_title and not hwnd and not region:
+            quiet = 0
+            settle_until = min(deadline, time.perf_counter() + 1.65)
+            while time.perf_counter() + 0.12 < settle_until:
+                token.wait(0.12)
+                check(token)
+                sample = _cap_now()
+                if sample is None:
+                    break
+                g2 = _image_to_grid_gray(getattr(sample, "image", None))
+                if g2 is None:
+                    break
+                delta, _, tiles = compute_grid_diff(g1, g2)
+                quiet = quiet + 1 if delta < 0.005 and tiles <= 2 else 0
+                last_frame, g1 = sample, g2
+                if quiet >= 2:
+                    break
+            settled = (quiet >= 2) if time.perf_counter() - t_start >= 0.24 else None
+            global_diff, max_tile_diff, changed_tiles = compute_grid_diff(g0, g1)
+
+        fg_end = get_foreground_focus_info()
+        fg_end_hwnd = int(fg_end.get("fg_hwnd") or 0)
+        if not hwnd and fg_end_hwnd != int(fg0.get("fg_hwnd") or 0):
+            return ToolResult(False, "focus_changed", error="等待期间窗口已切换，请重新观察")
+        fg_end_title = get_window_title_fast(fg_end_hwnd)
+        rec, obs_meta = state_tracker.observe_and_cache(
+            last_frame,
+            fg_hwnd=fg_end_hwnd,
+            focus_hwnd=int(fg_end.get("focus_hwnd") or 0),
+            fg_title=fg_end_title,
+            include_ocr=True,
+            ocr_fn=grounder.ocr.recognize,
+            fresh_ocr=ocr_res if ocr_frame is last_frame and isinstance(ocr_res, dict) and ocr_res.get("ok") else None,
+            extract_fn=extract_ocr_elements_with_xy,
+            prepare_vlm_jpeg=True,
+            source="wait_for_change",
+        )
+        waited_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+        return ToolResult(
+            True,
+            matched_status,
+            verified=matched_status not in ("no_change", "settled_unchanged"),
+            data={
+                "waited_ms": waited_ms,
+                "settled": settled,
+                "compared_model_frame": compare_first,
+                "frame_id": rec.frame_id,
+                "state_revision": rec.state_revision,
+                "fg_title": fg_end_title[:72],
+                "global_diff": global_diff,
+                "max_tile_diff": max_tile_diff,
+                "changed_tiles": changed_tiles,
+                "ocr_source_frame_id": obs_meta["ocr_source_frame_id"],
+                "ocr_ms": obs_meta["ocr_ms"],
+                "vlm_encode_ms": obs_meta["vlm_encode_ms"],
+                "ocr_cache_hit": obs_meta["ocr_cache_hit"],
+                "elements": list(rec.ocr_elements or [])[:42],
+            },
+        )
 
     reg.register(ToolSpec("observe_screen", "Observe the current desktop screen, open windows, and visible OCR text.", {"type": "object", "properties": {"include_ocr": {"type": "boolean"}}}, _h_observe_screen, progress_label="正在查看屏幕"))
     reg.register(ToolSpec("capture_region", "Crop a screen rectangle and OCR the text inside it.", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}}}, _h_capture_region))
@@ -525,7 +711,23 @@ def build_default_tool_registry(
     reg.register(ToolSpec("locate_element", "Locate visible text on screen and move Pilot pointer to highlight it without clicking.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, _h_locate_element, progress_label="正在定位目标"))
     reg.register(ToolSpec("locate_icon", "Locate a non-text visual icon or element using the local vision model.", {"type": "object", "required": ["description"], "properties": {"description": {"type": "string"}}}, _h_locate_icon, progress_label="正在看屏定位"))
     reg.register(ToolSpec("get_recent_actions", "Inspect recent tool execution receipts and results.", {"type": "object", "properties": {}}, _h_get_recent_actions))
-    reg.register(ToolSpec("wait_for_change", "Wait briefly for a window or screen visual change.", {"type": "object", "properties": {"hwnd": {"type": "integer"}, "timeout_ms": {"type": "integer"}}}, _h_wait_for_change))
+    reg.register(ToolSpec(
+        "wait_for_change",
+        "Wait efficiently (lightweight polling, zero repeated full OCR) for a meaningful screen, title, or expected text change (e.g., after page navigation or WebGL loading), then return one fresh frame + OCR.",
+        {
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer"},
+                "timeout_ms": {"type": "integer"},
+                "expected_text": {"type": "string"},
+                "wait_for_title_change": {"type": "boolean"},
+                "region": {"type": "array", "items": {"type": "integer"}},
+                "poll_ms": {"type": "integer"},
+            },
+        },
+        _h_wait_for_change,
+        progress_label="正在等待画面变化",
+    ))
 
     # ── 2. App Discovery & Window Management ───────────────────────────────
 
@@ -579,8 +781,9 @@ def build_default_tool_registry(
         if existing is not None:
             on_status("正在切换窗口")
             ok_act = activate_window_hwnd(existing.hwnd, existing.pid, token, timeout_s=1.5)
-            screen_agent.bind_window(existing)
-            app_index.record_mention(existing.display_app_name or existing.title[:20])
+            if ok_act:
+                screen_agent.bind_window(existing)
+                app_index.record_mention(existing.display_app_name or existing.title[:20])
             return ToolResult(
                 ok_act,
                 "reused_existing_window" if ok_act else "foreground_blocked",
@@ -596,7 +799,7 @@ def build_default_tool_registry(
             return ToolResult(False, "launch_failed", error=info, side_effect=True)
         if entry is not None:
             app_index.record_mention(entry.name)
-        # Wait briefly for a new window to appear so follow-up steps can bind it!
+        # Wait briefly for a matching new window to appear so follow-up steps can bind it!
         new_win: Optional[WindowInfo] = None
         deadline = time.perf_counter() + 4.5
         while time.perf_counter() < deadline:
@@ -605,16 +808,28 @@ def build_default_tool_registry(
             cur_wins = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
             added = [w for w in cur_wins if w.hwnd not in before_hwnds]
             if added:
-                new_win = added[0]
                 if entry and entry.exe_name:
                     exact = [w for w in added if w.exe_name.lower() == entry.exe_name.lower()]
                     if exact:
                         new_win = exact[0]
-                break
+                        break
+                elif target_name_k:
+                    matched_name = [
+                        w for w in added
+                        if target_name_k in (w.display_app_name or "").casefold()
+                        or target_name_k in (w.title or "").casefold()
+                    ]
+                    if matched_name:
+                        new_win = matched_name[0]
+                        break
+                else:
+                    new_win = added[0]
+                    break
         if new_win is not None:
             activated = activate_window_hwnd(new_win.hwnd, new_win.pid, token, timeout_s=1.2)
-            screen_agent.bind_window(new_win)
-            return ToolResult(True, "launched", verified=True, side_effect=True, data={"info": info, "hwnd": new_win.hwnd, "pid": new_win.pid, "title": new_win.title[:60], "exe": new_win.exe_name, "foreground": activated})
+            if activated:
+                screen_agent.bind_window(new_win)
+            return ToolResult(True, "launched", verified=bool(activated), side_effect=True, data={"info": info, "hwnd": new_win.hwnd, "pid": new_win.pid, "title": new_win.title[:60], "exe": new_win.exe_name, "foreground": activated})
         return ToolResult(True, "launched_pending_window", verified=False, side_effect=True, data={"info": info})
 
     def _h_activate_window(args: Dict[str, Any], token: Any) -> ToolResult:
@@ -633,8 +848,9 @@ def build_default_tool_registry(
         on_status("正在切换窗口")
         ms_idle = get_ms_since_last_user_input()
         ok = activate_window_hwnd(win.hwnd, win.pid, token)
-        screen_agent.bind_window(win)
-        app_index.record_mention(win.display_app_name or win.title[:20])
+        if ok:
+            screen_agent.bind_window(win)
+            app_index.record_mention(win.display_app_name or win.title[:20])
         if not ok and is_window_elevated(win.hwnd, win.pid):
             return ToolResult(
                 False,
@@ -726,7 +942,7 @@ def build_default_tool_registry(
     reg.register(ToolSpec("restore_window", "Restore a minimized window to normal visibility (prefer passing query=title/app name).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_activate_window, side_effect=True))
     reg.register(ToolSpec("minimize_window", "Minimize a target window (prefer passing query=title/app name).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_minimize_window, side_effect=True))
     reg.register(ToolSpec("close_window", "Politely close a target application window (animates Pilot pointer to × and sends WM_CLOSE; never force-kills or moves user mouse).", {"type": "object", "properties": {"query": {"type": "string"}, "hwnd": {"type": "integer"}}}, _h_close_window, side_effect=True, progress_label="正在关闭窗口"))
-    reg.register(ToolSpec("switch_window", "Bind Pilot's independent target pointer to an open window without stealing foreground or moving OS mouse.", {"type": "object", "properties": {"hwnd": {"type": "integer"}, "query": {"type": "string"}}}, _h_switch_window))
+    reg.register(ToolSpec("switch_window", "Bind Pilot's independent target pointer to an open window without stealing foreground or moving OS mouse.", {"type": "object", "properties": {"hwnd": {"type": "integer"}, "query": {"type": "string"}}}, _h_switch_window, side_effect=True))
     reg.register(ToolSpec("list_application_windows", "List all open windows belonging to an app query.", {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}, _h_list_windows))
 
     # ── 3. Independent Pointer & UI Actions (ZERO OS mouse injection!) ─────
@@ -739,31 +955,87 @@ def build_default_tool_registry(
         if hit is not None:
             screen_agent.bind_window(hit)
 
+    independent_pointer = getattr(visual_mouse, "independent", False) is True
+    pointer_delivery = "post_message" if independent_pointer else "visual_sendinput"
+
     def _run_visual_click_xy(x: int, y: int, *, button: str = "left", double: bool = False, label: str = "", token: Any) -> ToolResult:
         on_status(f"正在点击「{label[:12]}」" if label else "正在点击")
         vres = visual_mouse.click_at(int(x), int(y), button=button, double=double, token=token, label=label)
-        if vres.ok and vres.target_hwnd:
+        partial = (getattr(vres, "partial", False) is True) or (
+            isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
+        )
+        if vres.ok and vres.target_hwnd and not independent_pointer:
             _sync_target_from_hwnd(vres.target_hwnd)
         return ToolResult(
             vres.ok,
             vres.status,
-            verified=vres.ok,
+            verified=vres.ok and not independent_pointer,
             side_effect=True,
-            outcome_unknown=False,
+            outcome_unknown=bool(partial),
             data={
-                "delivery": "visual_sendinput",
+                "delivery": pointer_delivery, "system_mouse_injected": not independent_pointer,
                 "xy": list(vres.xy),
                 "hwnd": vres.target_hwnd,
                 "button": button,
                 "double": double,
                 "yielded": vres.yielded,
-                "system_mouse_injected": True,
+                "partial": partial,
             },
             error="" if vres.ok else (vres.error or vres.status),
         )
 
+    def _check_stale_coord(
+        args: Dict[str, Any],
+        target_x: Optional[int] = None,
+        target_y: Optional[int] = None,
+    ) -> Optional[ToolResult]:
+        if state_tracker is None:
+            return None
+        from .desktop_state import get_virtual_screen_rect, get_window_rect_and_dpi, get_window_title_fast
+        fg_info = get_foreground_focus_info()
+        fg_now = int(fg_info.get("fg_hwnd") or 0)
+        focus_now = int(fg_info.get("focus_hwnd") or 0)
+        real_title = get_window_title_fast(fg_now)
+        obs = getattr(state_tracker, "last_observed", None)
+        is_live_win = False
+        if fg_now and os.name == "nt":
+            try:
+                import ctypes as _ct
+                is_live_win = bool(_ct.windll.user32.IsWindow(fg_now))
+            except Exception:
+                is_live_win = False
+        cur_title = real_title if real_title else ("" if is_live_win else None)
+        cur_rect, cur_dpi = get_window_rect_and_dpi(fg_now)
+        cur_screen_rect = get_virtual_screen_rect() if (obs is not None and getattr(obs, "screen_rect_at_capture", None) is not None and getattr(obs.frame, "window_hwnd", 0) == 0) else None
+        nack = state_tracker.check_coordinate_freshness(
+            current_fg_hwnd=fg_now,
+            current_focus_hwnd=focus_now,
+            current_fg_title=cur_title,
+            current_fg_rect=cur_rect,
+            current_fg_dpi=cur_dpi,
+            target_x=target_x,
+            target_y=target_y,
+            exclude_hwnds=exclude_hwnds_getter(),
+            expected_frame_id=args.get("expected_frame_id"),
+            expected_state_revision=args.get("expected_state_revision"),
+            current_screen_rect=cur_screen_rect,
+        )
+        if nack is not None:
+            return ToolResult(
+                False,
+                "input_nack",
+                verified=False,
+                side_effect=False,
+                data={"input_nack": True, **nack},
+                error=f"画面状态已变化（{nack.get('reason')}），已拒绝过期坐标操作，请基于最新画面重新决策",
+            )
+        return None
+
     def _h_click_at(args: Dict[str, Any], token: Any) -> ToolResult:
         x, y = int(args["x"]), int(args["y"])
+        nack_res = _check_stale_coord(args, target_x=x, target_y=y)
+        if nack_res is not None:
+            return nack_res
         btn = "right" if str(args.get("button") or "left").lower() == "right" else "left"
         dbl = bool(args.get("double", False))
         lbl = str(args.get("label") or "")
@@ -773,25 +1045,45 @@ def build_default_tool_registry(
 
     def _h_drag(args: Dict[str, Any], token: Any) -> ToolResult:
         x0, y0, x1, y1 = int(args["x0"]), int(args["y0"]), int(args["x1"]), int(args["y1"])
+        nack_res = _check_stale_coord(args, target_x=x0, target_y=y0)
+        if nack_res is not None:
+            return nack_res
         if visual_mouse is None:
             return ToolResult(False, "unsupported", error="当前独立指针后端不支持后台拖拽（绝不动系统鼠标）")
         on_status("正在拖拽")
         vres = visual_mouse.drag(x0, y0, x1, y1, token=token)
-        if vres.ok and vres.target_hwnd:
+        partial = (getattr(vres, "partial", False) is True) or (
+            isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
+        )
+        if vres.ok and vres.target_hwnd and not independent_pointer:
             _sync_target_from_hwnd(vres.target_hwnd)
-        return ToolResult(vres.ok, vres.status, verified=vres.ok, side_effect=True, data={"delivery": "visual_sendinput", "from": [x0, y0], "to": [x1, y1], "yielded": vres.yielded}, error="" if vres.ok else vres.error)
+        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "from": [x0, y0], "to": [x1, y1], "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
 
     def _h_scroll_at(args: Dict[str, Any], token: Any) -> ToolResult:
         direction = "up" if str(args.get("direction") or "down").lower() in ("up", "上") else "down"
         notches = max(1, min(12, int(args.get("notches") or 4)))
         if visual_mouse is None:
             return _h_scroll(args, token)
-        fr = screen_agent.capture_fn()
-        x = int(args.get("x") or (fr.origin_x + fr.width // 2))
-        y = int(args.get("y") or (fr.origin_y + fr.height // 2))
+        nack_res = _check_stale_coord(args, target_x=args.get("x"), target_y=args.get("y"))
+        if nack_res is not None:
+            return nack_res
+        if args.get("x") is not None and args.get("y") is not None:
+            x, y = int(args["x"]), int(args["y"])
+        else:
+            obs = getattr(state_tracker, "last_observed", None) if state_tracker is not None else None
+            if obs is not None and obs.width > 0 and obs.height > 0:
+                x = int(args["x"]) if args.get("x") is not None else (obs.origin_x + obs.width // 2)
+                y = int(args["y"]) if args.get("y") is not None else (obs.origin_y + obs.height // 2)
+            else:
+                fr = screen_agent.capture_fn()
+                x = int(args["x"]) if args.get("x") is not None else (fr.origin_x + fr.width // 2)
+                y = int(args["y"]) if args.get("y") is not None else (fr.origin_y + fr.height // 2)
         on_status("正在滚动")
         vres = visual_mouse.scroll_at(x, y, direction=direction, notches=notches, token=token)
-        return ToolResult(vres.ok, vres.status, verified=vres.ok, side_effect=True, data={"delivery": "visual_sendinput", "xy": list(vres.xy), "direction": direction, "notches": notches, "yielded": vres.yielded}, error="" if vres.ok else vres.error)
+        partial = (getattr(vres, "partial", False) is True) or (
+            isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
+        )
+        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "xy": list(vres.xy), "direction": direction, "notches": notches, "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
 
     def _run_screen_click(kind: str, args: Dict[str, Any], token: Any) -> ToolResult:
         target = str(args["target"])
@@ -872,14 +1164,23 @@ def build_default_tool_registry(
 
     reg.register(ToolSpec("move_pointer", "Move Pilot's overlay pointer (never moves OS mouse).", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"}}}, _h_move_pointer))
     reg.register(ToolSpec("hover", "Hover Pilot's overlay pointer over coordinates.", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"}}}, _h_move_pointer))
-    reg.register(ToolSpec("click_at", "Visually move Pilot pointer and click at exact screen coordinates [x, y] (yields immediately if user moves mouse).", {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string", "enum": ["left", "right"]}, "double": {"type": "boolean"}, "label": {"type": "string"}}}, _h_click_at, side_effect=True, progress_label="正在点击"))
+    point_properties = {
+        "target_ref": {"type": "string", "description": "Exact ref from the latest screen OCR. Prefer this over x,y for text."},
+        "space": {"type": "string", "enum": ["desktop", "image"], "description": "Pixel space for x,y. image uses the shown thumbnail."},
+        "x": {"type": "integer"}, "y": {"type": "integer"}, "label": {"type": "string"},
+        "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"},
+    }
+    reg.register(ToolSpec("click_at", "Click a visible target by current target_ref, or use x,y with explicit space.", {
+        "type": "object", "properties": {**point_properties,
+            "button": {"type": "string", "enum": ["left", "right"]}, "double": {"type": "boolean"}},
+    }, _h_click_at, side_effect=True, progress_label="正在点击"))
     reg.register(ToolSpec("click", "Locate a visible text button/input/icon on screen and left-click it (visual-first).", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("click", a, t), side_effect=True, progress_label="正在点击"))
     reg.register(ToolSpec("double_click", "Locate a visible target on screen and double-click it.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("double_click", a, t), side_effect=True, progress_label="正在双击"))
     reg.register(ToolSpec("right_click", "Locate a visible target on screen and right-click it.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True, progress_label="正在右键"))
     reg.register(ToolSpec("open_context_menu", "Open a context menu by right-clicking a target.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True))
     reg.register(ToolSpec("scroll", "Scroll the active or targeted window up or down.", {"type": "object", "required": ["direction"], "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll, side_effect=True, progress_label="正在滚动"))
-    reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
-    reg.register(ToolSpec("drag", "Smoothly drag from [x0, y0] to [x1, y1] (yields & releases button immediately if user moves mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}}}, _h_drag, side_effect=True, progress_label="正在拖拽"))
+    reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
+    reg.register(ToolSpec("drag", "Smoothly drag from [x0, y0] to [x1, y1] (yields & releases button immediately if user moves mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_drag, side_effect=True, progress_label="正在拖拽"))
     def _h_draw_annotation(args: Dict[str, Any], token: Any) -> ToolResult:
         from .drawing_annotations import DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_TTL_S, build_annotation_spec
         kind = str(args.get("kind") or "ellipse").strip().lower()
@@ -995,16 +1296,105 @@ def build_default_tool_registry(
             },
         )
 
-    def _ensure_target_foreground_for_kbd(token: Any) -> None:
+    def _capture_input_recipient(uia_worker: Any = None) -> Dict[str, Any]:
+        """Snapshot the actual input recipient (top-level HWND, child focus HWND, caret HWND, and redacted UIA identity)."""
+        fg = get_foreground_focus_info() or {}
+        rec: Dict[str, Any] = {
+            "fg_hwnd": int(fg.get("fg_hwnd") or 0),
+            "focus_hwnd": int(fg.get("focus_hwnd") or 0),
+            "caret_hwnd": int(fg.get("caret_hwnd") or 0),
+            "uia_id": "",
+            "uia_meta": {},
+        }
+        info_fn = getattr(uia_worker, "focused_element_info", None)
+        if callable(info_fn):
+            try:
+                info = info_fn()
+                if isinstance(info, dict):
+                    if info.get("ok"):
+                        rec["uia_id"] = str(info.get("identity") or "")[:160]
+                        # Redacted structural diagnostics only (NEVER reads text/value/title!)
+                        rec["uia_meta"] = {
+                            "pid": int(info.get("pid") or 0),
+                            "hwnd": int(info.get("hwnd") or 0),
+                            "runtime_id": str(info.get("runtime_id") or "")[:80],
+                            "control_type": str(info.get("control_type") or "")[:40],
+                            "automation_id": str(info.get("automation_id") or "")[:64],
+                            "empty_aid": bool(info.get("empty_aid", not bool(info.get("automation_id")))),
+                            "class_name": str(info.get("class_name") or "")[:48],
+                            "is_password": bool(info.get("is_password", False)),
+                            "editable": bool(info.get("editable", False)),
+                            "has_value_pattern": bool(info.get("has_value_pattern", False)),
+                            "bounds": info.get("bounds"),
+                            "parent_control_type": str(info.get("parent_control_type") or "")[:40],
+                            "parent_automation_id": str(info.get("parent_automation_id") or "")[:64],
+                            "parent_runtime_id": str(info.get("parent_runtime_id") or "")[:80],
+                        }
+                        return rec
+                    else:
+                        rec["uia_meta"] = {"ok": False, "error": str(info.get("error") or "")[:64]}
+                        return rec
+            except Exception:
+                rec["uia_meta"] = {"ok": False, "error": "uia_query_failed"}
+                return rec
+        fn = getattr(uia_worker, "focused_element_identity", None)
+        if callable(fn):
+            try:
+                uid = fn()
+                if isinstance(uid, str) and uid:
+                    rec["uia_id"] = uid[:160]
+            except Exception:
+                pass
+        return rec
+
+    def _recipients_match(expected: Dict[str, Any], current: Dict[str, Any]) -> Tuple[bool, str]:
+        exp_fg = int(expected.get("fg_hwnd") or 0)
+        cur_fg = int(current.get("fg_hwnd") or 0)
+        if exp_fg and cur_fg != exp_fg:
+            return (False, "fg_hwnd_changed")
+        exp_uia = str(expected.get("uia_id") or "")
+        cur_uia = str(current.get("uia_id") or "")
+        exp_foc = int(expected.get("focus_hwnd") or 0)
+        cur_foc = int(current.get("focus_hwnd") or 0)
+        if exp_foc and cur_foc != exp_foc:
+            # Allow ONLY Chromium's outer-frame -> embedded-render-host promotion when the exact
+            # verified UIA element identity (including RuntimeId) is strictly unchanged.
+            is_same_host_promotion = (
+                bool(exp_uia)
+                and cur_uia == exp_uia
+                and exp_fg > 0
+                and cur_fg == exp_fg
+                and exp_foc == exp_fg
+                and f"|rt:42.{cur_foc}." in cur_uia
+            )
+            if not is_same_host_promotion:
+                return (False, "focus_hwnd_changed")
+        exp_caret = int(expected.get("caret_hwnd") or 0)
+        cur_caret = int(current.get("caret_hwnd") or 0)
+        if exp_caret and cur_caret and cur_caret != exp_caret:
+            return (False, "caret_hwnd_changed")
+        if exp_uia:
+            if not cur_uia:
+                return (False, "recipient_unverifiable")
+            if cur_uia != exp_uia:
+                return (False, "uia_element_changed")
+        return (True, "")
+
+    def _ensure_target_foreground_for_kbd(token: Any, *, expected_hwnd: int = 0) -> None:
         """If Pilot's own bar holds focus, return focus to bound target (or current foreground window in visual mode)
-        and briefly wait out post-Enter idle debounce so keyboard commands don't self-block."""
-        fg_now = get_foreground_focus_info().get("fg_hwnd", 0)
+        and briefly wait out post-Enter idle debounce so keyboard commands don't self-block.
+
+        When `expected_hwnd` is given, NEVER silently re-bind to a different foreground window!
+        """
+        fg_now = int(get_foreground_focus_info().get("fg_hwnd") or 0)
         excl = set(exclude_hwnds_getter())
         cur = getattr(screen_agent, "active_target", None)
-        if visual_mouse is not None and fg_now and fg_now not in excl:
+        if expected_hwnd and fg_now and fg_now != expected_hwnd:
+            return
+        if visual_mouse is not None and fg_now and fg_now not in excl and not expected_hwnd:
             _sync_target_from_hwnd(fg_now)
             cur = getattr(screen_agent, "active_target", cur)
-        elif cur is not None and int(getattr(cur, "hwnd", 0)) and fg_now != int(cur.hwnd):
+        elif not expected_hwnd and cur is not None and int(getattr(cur, "hwnd", 0)) and fg_now != int(cur.hwnd):
             activate_window_hwnd(int(cur.hwnd), int(getattr(cur, "pid", 0)), token, timeout_s=1.2)
         idle_fn = getattr(screen_agent, "is_user_idle", None)
         if callable(idle_fn):
@@ -1016,32 +1406,296 @@ def build_default_tool_registry(
     def _h_type_text(args: Dict[str, Any], token: Any) -> ToolResult:
         text = str(args["text"])
         as_draft = bool(args.get("as_draft", False))
+        clear_first = bool(args.get("clear_first", False))
+        expected_rec = args.get("_expected_recipient")
+        raw_target_xy = args.get("_target_xy")
+        target_xy: Optional[Tuple[int, int]] = (
+            (int(raw_target_xy[0]), int(raw_target_xy[1]))
+            if isinstance(raw_target_xy, (list, tuple)) and len(raw_target_xy) == 2
+            else None
+        )
         on_status("正在输入")
         if visual_mouse is not None or not as_draft:
-            _ensure_target_foreground_for_kbd(token)
-        fg_before = get_foreground_focus_info()
-        # In Skydive-style visual mode, typing is an atomic action into the focused input/search box
-        # (never auto-sends Enter — so even `as_draft=true` safely types the draft without sending!).
+            _ensure_target_foreground_for_kbd(token, expected_hwnd=int((expected_rec or {}).get("fg_hwnd") or 0))
+        rec_before = expected_rec if isinstance(expected_rec, dict) else _capture_input_recipient(uia)
+        if isinstance(expected_rec, dict):
+            cur_pre = _capture_input_recipient(uia)
+            ok_r, r_why = _recipients_match(expected_rec, cur_pre)
+            if not ok_r:
+                return ToolResult(
+                    False,
+                    "focus_changed",
+                    verified=False,
+                    side_effect=False,
+                    outcome_unknown=False,
+                    data={"typed": False, "submitted": False, "reason": r_why, "recipient_before": expected_rec, "recipient_after": cur_pre},
+                    error=f"输入前焦点目标发生变化（{r_why}），已停止输入",
+                )
+        # In Skydive-style visual mode, PREFER element-bound UIA ValuePattern.SetValue
+        # onto the exact verified focused element (by RuntimeId) so JS focus shifts inside
+        # `input` callbacks can NEVER spill characters into a wrong target box B!
         if visual_mouse is not None and hasattr(screen_agent, "_current_target_snapshot"):
             snap = screen_agent._current_target_snapshot(None)
             if snap is None:
                 return ToolResult(False, "not_found", error="未找到当前焦点窗口，请先点击输入框或激活窗口")
-            ex_res = screen_agent.executor.type_text(
-                text,
-                target_snapshot=snap,
-                token=token,
-                gate=getattr(screen_agent, "gate", None),
-                authorize_keyboard=lambda s, sc: bool(screen_agent.authorize_keyboard_fn(token, s, sc)) if screen_agent.authorize_keyboard_fn else True,
-                is_draft=False,
-                allow_overwrite_selected=True,
+            exp_uia_id = str(rec_before.get("uia_id") or "")
+            exp_meta = rec_before.get("uia_meta") or {}
+            if isinstance(exp_meta, dict) and exp_meta.get("is_password"):
+                return ToolResult(
+                    False,
+                    "password_blocked",
+                    verified=False,
+                    side_effect=False,
+                    data={"typed": False, "submitted": False, "hwnd": snap.hwnd, "recipient_before": rec_before},
+                    error="检测到密码输入框，已拒绝自动写入",
+                )
+            set_fv = getattr(uia, "set_focused_value", None)
+            # Chromium OmniboxViewViews inline-autocompletes stale history URLs onto ValuePattern.SetValue,
+            # causing `actual != target` (e.g. appending `/search?q=...`). Route it via locked SendInput instead.
+            is_chromium_omnibox = (
+                isinstance(exp_meta, dict)
+                and str(exp_meta.get("class_name") or "") == "OmniboxViewViews"
             )
-            fg_after = get_foreground_focus_info()
+            if callable(set_fv) and exp_uia_id and not as_draft and not is_chromium_omnibox:
+                try:
+                    fv_res = set_fv(
+                        text,
+                        expected_identity=exp_uia_id,
+                        expected_runtime_id=str(exp_meta.get("runtime_id") or "") if isinstance(exp_meta, dict) else "",
+                        expected_automation_id=str(exp_meta.get("automation_id") or "") if isinstance(exp_meta, dict) else "",
+                        expected_pid=int(exp_meta.get("pid") or 0) if isinstance(exp_meta, dict) else 0,
+                        clear_first=clear_first,
+                        no_overwrite=False,
+                    )
+                except Exception as exc:
+                    fv_res = {"ok": False, "status": "outcome_unknown", "outcome_unknown": True, "error": str(exc)[:120]}
+                if isinstance(fv_res, dict):
+                    fv_status = str(fv_res.get("status") or "")
+                    if fv_status != "value_pattern_unsupported":
+                        rec_after = _capture_input_recipient(uia)
+                        ok_same, drift_why = _recipients_match(rec_before, rec_after)
+                        drifted = bool(fv_res.get("focus_changed")) or (not ok_same)
+                        verified_ok = bool(fv_res.get("verified"))
+                        if drifted:
+                            return ToolResult(
+                                False,
+                                "focus_changed",
+                                verified=False,
+                                side_effect=True,
+                                # Element-bound SetValue wrote ONLY to target A; wrong target B received 0 chars.
+                                outcome_unknown=bool(fv_res.get("outcome_unknown", False)) and not verified_ok,
+                                data={
+                                    "delivery": "uia_focused_value",
+                                    "typed": verified_ok,
+                                    "submitted": False,
+                                    "focus_changed": True,
+                                    "wrong_target_chars": 0,
+                                    "reason": drift_why or str(fv_res.get("error") or "uia_element_changed"),
+                                    "as_draft": as_draft,
+                                    "hwnd": snap.hwnd,
+                                    "focus_hwnd": rec_after["focus_hwnd"],
+                                    "recipient_before": rec_before,
+                                    "recipient_after": rec_after,
+                                },
+                                error=f"目标写入后焦点发生变化（{drift_why or fv_res.get('error') or 'uia_element_changed'}），已阻止回车提交（未向错误输入框写字）",
+                            )
+                        if fv_res.get("ok") and verified_ok:
+                            return ToolResult(
+                                True,
+                                "typed",
+                                verified=True,
+                                side_effect=True,
+                                data={
+                                    "delivery": "uia_focused_value",
+                                    "text": text,
+                                    "typed": True,
+                                    "submitted": False,
+                                    "wrong_target_chars": 0,
+                                    "as_draft": as_draft,
+                                    "hwnd": snap.hwnd,
+                                    "focus_hwnd": rec_after["focus_hwnd"],
+                                    "recipient": rec_after,
+                                },
+                            )
+                        # Hard-stop on password_blocked, readonly, not_empty, recipient_unverifiable, outcome_unknown!
+                        # NEVER fall back to global SendInput when direct write failed for identity/safety reasons.
+                        return ToolResult(
+                            False,
+                            fv_status or "uia_write_failed",
+                            verified=False,
+                            side_effect=bool(fv_res.get("outcome_unknown")),
+                            outcome_unknown=bool(fv_res.get("outcome_unknown")),
+                            data={
+                                "delivery": "uia_focused_value",
+                                "typed": False,
+                                "submitted": False,
+                                "reason": str(fv_res.get("error") or fv_status),
+                                "hwnd": snap.hwnd,
+                                "recipient_before": rec_before,
+                                "recipient_after": rec_after,
+                            },
+                            error=f"直接写入目标控件未完成（{fv_res.get('error') or fv_status}），已停止以避免串框",
+                        )
+
+            # Fallback ONLY when ValuePattern is unsupported (or OmniboxViewViews / as_draft / mock without set_focused_value).
+            # Check recipient identity BEFORE EVERY SINGLE CHARACTER chunk (chunk_size=1 when UIA ID is locked)
+            # and stop immediately on any drift or unverifiable recipient (partial_typed, NEVER auto-retry).
+            # If a UIA worker failed or returned an empty identity,
+            # refuse automated global SendInput rather than typing blind into an unknown recipient!
+            has_uia_lock = bool(exp_uia_id)
+            if (
+                not has_uia_lock
+                and isinstance(exp_meta, dict)
+                and bool(exp_meta)
+            ):
+                return ToolResult(
+                    False,
+                    "recipient_unverifiable",
+                    verified=False,
+                    side_effect=False,
+                    data={
+                        "typed": False,
+                        "submitted": False,
+                        "reason": str(exp_meta.get("error") or "uia_identity_unavailable"),
+                        "hwnd": snap.hwnd,
+                        "recipient_before": rec_before,
+                    },
+                    error="无法核验当前焦点控件身份（UIA 查询失败），已停止自动输入以避免串框",
+                )
+            # For canvas-backed web apps (e.g. WebGL/Flutter) where the initial focus is a non-editable
+            # Group/Document/Pane container and typing char 1 dynamically mounts an Edit inside the SAME
+            # window (fg_hwnd + pid), allow promotion ONLY if the newly mounted Edit's bounding box
+            # actually contains the clicked target point `target_xy` (within 40px) AND sits inside the
+            # original container bounds! An unrelated popup/sidebar Edit stealing focus is strictly blocked.
+            lock_state = {"rec": rec_before, "promoted": False}
+            def _is_canvas_to_edit_promotion(prev_r: Dict[str, Any], cur_r: Dict[str, Any]) -> bool:
+                if lock_state["promoted"]:
+                    return False
+                if int(prev_r.get("fg_hwnd") or 0) <= 0 or int(cur_r.get("fg_hwnd") or 0) != int(prev_r.get("fg_hwnd") or 0):
+                    return False
+                pm = prev_r.get("uia_meta") or {}
+                cm = cur_r.get("uia_meta") or {}
+                if not isinstance(pm, dict) or not isinstance(cm, dict):
+                    return False
+                if pm.get("editable") or pm.get("control_type") not in ("ControlType.Group", "ControlType.Document", "ControlType.Pane"):
+                    return False
+                if cm.get("is_password"):
+                    return False
+                if int(pm.get("pid") or 0) <= 0 or int(cm.get("pid") or 0) != int(pm.get("pid") or 0):
+                    return False
+                if cm.get("control_type") not in ("ControlType.Edit", "ControlType.ComboBox") or not bool(cur_r.get("uia_id")):
+                    return False
+                # STRICT spatial & structural target-binding requirement:
+                # Never blindly accept ANY Edit appearing in the same process!
+                cb = cm.get("bounds")
+                if not (isinstance(cb, (list, tuple)) and len(cb) == 4):
+                    return False
+                cl, ct, cr, cbot = (int(cb[0]), int(cb[1]), int(cb[2]), int(cb[3]))
+                if cr <= cl or cbot <= ct:
+                    return False
+                if target_xy is None:
+                    return False
+                tx, ty = target_xy
+                pad = 40
+                if not (cl - pad <= tx <= cr + pad and ct - pad <= ty <= cbot + pad):
+                    return False
+                pb = pm.get("bounds")
+                if not isinstance(pb, (list, tuple)) or len(pb) != 4:
+                    return False
+                pl, pt, pr, pbot = map(int, pb)
+                return (pl <= tx < pr and pt <= ty < pbot
+                        and cl >= pl - 24 and ct >= pt - 24 and cr <= pr + 24 and cbot <= pbot + 24)
+
+            def _per_chunk_check() -> Tuple[bool, str]:
+                if not has_uia_lock:
+                    cur_fg_info = get_foreground_focus_info() or {}
+                    cur_fg = int(cur_fg_info.get("fg_hwnd") or 0)
+                    exp_fg = int(lock_state["rec"].get("fg_hwnd") or 0)
+                    if exp_fg and cur_fg != exp_fg:
+                        return (False, "fg_hwnd_changed")
+                    cur_foc = int(cur_fg_info.get("focus_hwnd") or 0)
+                    exp_foc = int(lock_state["rec"].get("focus_hwnd") or 0)
+                    if exp_foc and cur_foc != exp_foc:
+                        return (False, "focus_hwnd_changed")
+                    cur_caret = int(cur_fg_info.get("caret_hwnd") or 0)
+                    exp_caret = int(lock_state["rec"].get("caret_hwnd") or 0)
+                    if exp_caret and cur_caret and cur_caret != exp_caret:
+                        return (False, "caret_hwnd_changed")
+                    return (True, "")
+                cur_r = _capture_input_recipient(uia)
+                ok_m, why_m = _recipients_match(lock_state["rec"], cur_r)
+                if ok_m:
+                    return (True, "")
+                if why_m in ("uia_element_changed", "focus_hwnd_changed") and _is_canvas_to_edit_promotion(lock_state["rec"], cur_r):
+                    lock_state["rec"] = cur_r
+                    lock_state["promoted"] = True
+                    return (True, "")
+                return (False, why_m)
+
+            type_kw: Dict[str, Any] = {
+                "target_snapshot": snap,
+                "token": token,
+                "gate": getattr(screen_agent, "gate", None),
+                "authorize_keyboard": lambda s, sc: bool(screen_agent.authorize_keyboard_fn(token, s, sc)) if screen_agent.authorize_keyboard_fn else True,
+                "is_draft": as_draft,
+                "allow_overwrite_selected": not as_draft,
+            }
+            if has_uia_lock:
+                type_kw["chunk_size"] = 1
+                type_kw["recipient_check_fn"] = _per_chunk_check
+            ex_res = screen_agent.executor.type_text(text, **type_kw)
+            rec_after = _capture_input_recipient(uia)
+            ok_same, drift_why = _recipients_match(lock_state["rec"], rec_after)
+            if not ok_same and _is_canvas_to_edit_promotion(lock_state["rec"], rec_after):
+                lock_state["rec"] = rec_after
+                lock_state["promoted"] = True
+                ok_same, drift_why = True, ""
+            raw_chars_sent = getattr(ex_res, "chars_sent", 0)
+            chars_sent_val = int(raw_chars_sent) if isinstance(raw_chars_sent, (int, float)) else 0
+            raw_partial = getattr(ex_res, "partial", False)
+            partial_val = bool(raw_partial) if isinstance(raw_partial, bool) else False
+            if not ok_same:
+                return ToolResult(
+                    False,
+                    "focus_changed",
+                    verified=False,
+                    side_effect=True,
+                    outcome_unknown=True,
+                    data={
+                        "delivery": ex_res.delivery,
+                        "typed": bool(ex_res.ok),
+                        "partial": partial_val,
+                        "chars_sent": chars_sent_val,
+                        "submitted": False,
+                        "focus_changed": True,
+                        "reason": drift_why,
+                        "as_draft": as_draft,
+                        "hwnd": snap.hwnd,
+                        "focus_hwnd": rec_after["focus_hwnd"],
+                        "recipient_before": rec_before,
+                        "recipient_after": rec_after,
+                    },
+                    error=f"输入期间焦点接收者发生变化（{drift_why}），已中止后续提交，请核查目标输入框内容",
+                )
             return ToolResult(
                 bool(ex_res.ok),
                 ("draft_typed" if as_draft else "typed") if ex_res.ok else (ex_res.reason or "type_failed"),
                 verified=bool(ex_res.ok),
                 side_effect=True,
-                data={"delivery": ex_res.delivery, "text": text, "as_draft": as_draft, "hwnd": snap.hwnd, "focus_hwnd": fg_after["focus_hwnd"]},
+                outcome_unknown=bool(not ex_res.ok and partial_val),
+                data={
+                    "delivery": ex_res.delivery,
+                    "text": text,
+                    "typed": bool(ex_res.ok),
+                    "partial": partial_val,
+                    "chars_sent": chars_sent_val,
+                    "submitted": False,
+                    "as_draft": as_draft,
+                    "hwnd": snap.hwnd,
+                    "focus_hwnd": rec_after["focus_hwnd"],
+                    "recipient": rec_after,
+                    "promoted_from_canvas": bool(lock_state["promoted"]),
+                },
                 error="" if ex_res.ok else f"输入失败：{ex_res.reason}",
             )
         out = screen_agent.run_command(
@@ -1049,12 +1703,9 @@ def build_default_tool_registry(
             token,
             allow_control=True,
         )
-        fg_after = get_foreground_focus_info()
-        focus_drifted = (
-            out.delivery == "keyboard_sendinput"
-            and fg_before["fg_hwnd"] != 0
-            and (fg_after["fg_hwnd"] != fg_before["fg_hwnd"] or fg_after["focus_hwnd"] != fg_before["focus_hwnd"])
-        )
+        rec_after = _capture_input_recipient(uia)
+        ok_same, drift_why = _recipients_match(rec_before, rec_after)
+        focus_drifted = (out.delivery == "keyboard_sendinput" and rec_before["fg_hwnd"] != 0 and not ok_same)
         if out.status == "draft_retained" and on_draft_preview is not None:
             on_draft_preview(text, out.message)
         ok_typed = out.status in ("typed", "draft_filled_uia") and not focus_drifted
@@ -1069,23 +1720,42 @@ def build_default_tool_registry(
                 "message": out.message,
                 "draft_retained": out.status == "draft_retained",
                 "completed_text_recipient": {
-                    "hwnd": out.target_hwnd or fg_after["fg_hwnd"],
-                    "focus_hwnd": fg_after["focus_hwnd"],
+                    "hwnd": out.target_hwnd or rec_after["fg_hwnd"],
+                    "focus_hwnd": rec_after["focus_hwnd"],
                 },
+                "recipient_before": rec_before,
+                "recipient_after": rec_after,
                 "focus_changed": focus_drifted,
+                "reason": drift_why,
             },
             error=("输入期间前景焦点控件发生变化，已停止后续输入" if focus_drifted else ("" if ok_typed else out.message)),
         )
 
     def _h_hotkey(args: Dict[str, Any], token: Any) -> ToolResult:
         combo = str(args.get("combo") or args.get("key") or "")
-        _ensure_target_foreground_for_kbd(token)
+        expected_rec = args.get("_expected_recipient")
+        exp_hwnd = int((expected_rec or {}).get("fg_hwnd") or 0)
+        _ensure_target_foreground_for_kbd(token, expected_hwnd=exp_hwnd)
+        if isinstance(expected_rec, dict):
+            cur_rec = _capture_input_recipient(uia)
+            ok_r, r_why = _recipients_match(expected_rec, cur_rec)
+            if not ok_r:
+                return ToolResult(
+                    False,
+                    "focus_changed",
+                    verified=False,
+                    side_effect=False,
+                    data={"combo": combo, "submitted": False, "reason": r_why, "recipient_before": expected_rec, "recipient_after": cur_rec},
+                    error=f"按键发送前焦点目标发生变化（{r_why}），已取消 {combo}",
+                )
         out = screen_agent.run_command(ScreenCommand("hotkey", text=combo, raw=combo), token, allow_control=True)
+        out_unknown = "unknown" in str(getattr(out, "termination_reason", "") or "").lower() or "unknown" in str(getattr(out, "status", "") or "").lower()
         return ToolResult(
             out.status == "hotkey",
             out.status,
             verified=bool(out.verified),
             side_effect=True,
+            outcome_unknown=out_unknown,
             data={"combo": combo, "delivery": out.delivery, "message": out.message},
             error="" if out.status == "hotkey" else out.message,
         )
@@ -1101,6 +1771,240 @@ def build_default_tool_registry(
     reg.register(ToolSpec("press_key", "Send a single authorized key to the foreground target window.", {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}}, _h_hotkey, side_effect=True, sensitive=True))
     reg.register(ToolSpec("hotkey", "Send a keyboard shortcut (e.g. ctrl+f) to the foreground target window after authorization.", {"type": "object", "required": ["combo"], "properties": {"combo": {"type": "string"}}}, _h_hotkey, side_effect=True, sensitive=True))
     reg.register(ToolSpec("find_text", "Find text inside the active window via UIA TextPattern or OCR and point to it.", {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}, _h_find_text))
+
+    # ── 4b. Safe Composite Input Primitives (P0.5-B) ────────────────────────
+    # Reuse existing click/type/hotkey executors with strict step-by-step verification:
+    # - `submit` defaults to False (NEVER auto-submits unless caller explicitly sets True).
+    # - `as_draft=True` STRICTLY forbids `submit`.
+    # - Any input_nack, click failure, yield, cancel, or foreground switch aborts immediately.
+
+    def _h_type_and_enter(args: Dict[str, Any], token: Any) -> ToolResult:
+        text = str(args["text"])
+        as_draft = bool(args.get("as_draft", False))
+        submit = bool(args.get("submit", False)) and not as_draft
+        clear_first = bool(args.get("clear_first", False))
+        atomic_actions: List[str] = []
+
+        # Lock onto the EXACT input recipient (fg_hwnd + focus_hwnd + caret_hwnd + optional UIA id)
+        expected_rec = args.get("_expected_recipient")
+        if not isinstance(expected_rec, dict):
+            expected_rec = _capture_input_recipient(uia)
+
+        recipient_meta = expected_rec.get("uia_meta") or {}
+        if recipient_meta and (not expected_rec.get("uia_id") or recipient_meta.get("is_password")):
+            return ToolResult(False, "recipient_unverifiable", verified=False, side_effect=False,
+                              data={"typed": False, "submitted": False, "stage": "before_clear"},
+                              error="输入框身份无法确认或为密码框，未发送全选、文字或回车")
+        if clear_first and not (isinstance(expected_rec.get("uia_meta"), dict) and expected_rec["uia_meta"].get("has_value_pattern") and expected_rec.get("uia_id")):
+            check(token)
+            clr_res = _h_hotkey({"combo": "ctrl+a", "_expected_recipient": expected_rec}, token)
+            atomic_actions.append("hotkey")
+            if not clr_res.ok:
+                return ToolResult(False, clr_res.status, verified=False, side_effect=True, data={"typed": False, "submitted": False, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "clear_first"}, error=clr_res.error)
+            ok_c, c_why = _recipients_match(expected_rec, _capture_input_recipient(uia))
+            if not ok_c:
+                return ToolResult(False, "focus_changed", verified=False, side_effect=True, data={"typed": False, "submitted": False, "reason": c_why, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "after_clear"}, error=f"全选期间焦点目标发生变化（{c_why}），已停止输入与回车")
+
+        check(token)
+        type_args: Dict[str, Any] = {"text": text, "as_draft": as_draft, "clear_first": clear_first, "_expected_recipient": expected_rec}
+        if args.get("_target_xy") is not None:
+            type_args["_target_xy"] = args.get("_target_xy")
+        t_res = _h_type_text(type_args, token)
+        atomic_actions.append("type_text")
+        if not t_res.ok:
+            return ToolResult(
+                False,
+                t_res.status,
+                verified=False,
+                side_effect=True,
+                outcome_unknown=t_res.outcome_unknown,
+                data={**t_res.data, "submitted": False, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "type_text"},
+                error=t_res.error,
+            )
+
+        if not submit:
+            return ToolResult(
+                True,
+                t_res.status,
+                verified=t_res.verified,
+                side_effect=True,
+                data={**t_res.data, "submitted": False, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions)},
+            )
+
+        # If canvas-backed app dynamically promoted focus once (non-editable Group/Document -> Edit),
+        # lock subsequent Enter verification onto that exact newly promoted Edit's RuntimeId!
+        if bool((t_res.data or {}).get("promoted_from_canvas")) and isinstance((t_res.data or {}).get("recipient"), dict):
+            expected_rec = t_res.data["recipient"]
+
+        # Re-check recipient BEFORE brief wait AND AGAIN right AFTER wait (immediately before Enter!)
+        check(token)
+        cur_rec1 = _capture_input_recipient(uia)
+        ok_1, why_1 = _recipients_match(expected_rec, cur_rec1)
+        if not ok_1:
+            return ToolResult(
+                False,
+                "typed_not_submitted",
+                verified=False,
+                side_effect=True,
+                outcome_unknown=False,
+                data={"typed": True, "submitted": False, "reason": why_1, "recipient_before": expected_rec, "recipient_after": cur_rec1, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "before_enter"},
+                error=f"输入后焦点接收者发生变化（{why_1}），已保留输入且取消回车提交",
+            )
+        token.wait(0.04)
+        check(token)
+        cur_rec2 = _capture_input_recipient(uia)
+        ok_2, why_2 = _recipients_match(expected_rec, cur_rec2)
+        if not ok_2:
+            return ToolResult(
+                False,
+                "typed_not_submitted",
+                verified=False,
+                side_effect=True,
+                outcome_unknown=False,
+                data={"typed": True, "submitted": False, "reason": why_2, "recipient_before": expected_rec, "recipient_after": cur_rec2, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "after_wait_before_enter"},
+                error=f"等待提交前焦点接收者发生变化（{why_2}），已取消回车提交",
+            )
+        e_res = _h_hotkey({"combo": "enter", "_expected_recipient": expected_rec}, token)
+        atomic_actions.append("press_key")
+        return ToolResult(
+            e_res.ok,
+            "typed_and_submitted" if e_res.ok else ("typed_not_submitted" if e_res.status == "focus_changed" else e_res.status),
+            verified=bool(e_res.ok and e_res.verified),
+            side_effect=True,
+            outcome_unknown=bool(e_res.outcome_unknown),
+            data={**t_res.data, "typed": True, "submitted": bool(e_res.ok), "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions)},
+            error=e_res.error,
+        )
+
+    def _h_click_and_type(args: Dict[str, Any], token: Any) -> ToolResult:
+        x, y = int(args["x"]), int(args["y"])
+        text = str(args["text"])
+        as_draft = bool(args.get("as_draft", False))
+        submit = bool(args.get("submit", False)) and not as_draft
+        clear_first = bool(args.get("clear_first", False))
+        lbl = str(args.get("label") or "")
+
+        # Step 1: Validate freshness BEFORE clicking
+        nack_res = _check_stale_coord(args, target_x=x, target_y=y)
+        if nack_res is not None:
+            return nack_res
+        if visual_mouse is None:
+            return ToolResult(False, "unsupported", error="当前未启用视觉鼠标模式，无法执行 click_and_type")
+
+        atomic_actions: List[str] = []
+        # Step 2: Click target
+        c_res = _run_visual_click_xy(x, y, button="left", double=False, label=lbl, token=token)
+        atomic_actions.append("click_at")
+        if not c_res.ok:
+            return ToolResult(
+                False,
+                c_res.status,
+                verified=False,
+                side_effect=True,
+                data={**c_res.data, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "click_at"},
+                error=c_res.error,
+            )
+
+        clicked_hwnd = int((c_res.data or {}).get("hwnd") or 0)
+        check(token)
+        token.wait(0.06)
+        check(token)
+        clicked_rec = _capture_input_recipient(uia)
+        now_fg = int(clicked_rec.get("fg_hwnd") or 0)
+        if independent_pointer:
+            # A posted click can be ignored. Do not type into the previously focused field.
+            meta = clicked_rec.get("uia_meta") or {}
+            rect = meta.get("bounds")
+            if not (clicked_hwnd and clicked_hwnd == now_fg and clicked_rec.get("uia_id")
+                    and isinstance(rect, (tuple, list)) and len(rect) == 4
+                    and rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+                    and not meta.get("is_password")
+                    and (meta.get("editable") or meta.get("control_type") in (
+                        "ControlType.Edit", "ControlType.ComboBox", "ControlType.Group", "ControlType.Pane", "ControlType.Document"))):
+                return ToolResult(False, "recipient_unverifiable", verified=False, side_effect=True,
+                                  data={"typed": False, "submitted": False, "stage": "after_post"},
+                                  error="目标窗口未确认点击位置的输入框，已停止输入")
+        if clicked_hwnd and now_fg and now_fg != clicked_hwnd:
+            return ToolResult(
+                False,
+                "focus_changed",
+                verified=False,
+                side_effect=True,
+                data={"clicked_hwnd": clicked_hwnd, "current_fg_hwnd": now_fg, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "after_click"},
+                error="点击后前台窗口发生变化，已停止输入与提交",
+            )
+
+        # Step 3: Optionally select all, then type, then optionally submit — strictly locked to clicked_rec!
+        sub_res = _h_type_and_enter({
+            "text": text,
+            "submit": submit,
+            "clear_first": clear_first,
+            "as_draft": as_draft,
+            "_expected_recipient": clicked_rec,
+            "_target_xy": [x, y],
+        }, token)
+        all_actions = atomic_actions + list((sub_res.data or {}).get("atomic_actions") or [])
+        final_status = (
+            "clicked_typed_submitted"
+            if (sub_res.ok and sub_res.data.get("submitted"))
+            else ("clicked_draft_typed" if (sub_res.ok and as_draft) else ("clicked_and_typed" if sub_res.ok else sub_res.status))
+        )
+        return ToolResult(
+            sub_res.ok,
+            final_status,
+            verified=bool(sub_res.ok and sub_res.verified),
+            side_effect=True,
+            outcome_unknown=sub_res.outcome_unknown,
+            data={
+                "xy": [x, y],
+                "hwnd": clicked_hwnd,
+                "delivery": str((sub_res.data or {}).get("delivery") or ""),
+                "typed": bool((sub_res.data or {}).get("typed", False)),
+                "submitted": bool((sub_res.data or {}).get("submitted", False)),
+                "wrong_target_chars": (sub_res.data or {}).get("wrong_target_chars"),
+                "as_draft": as_draft,
+                "recipient": clicked_rec,
+                "atomic_actions": all_actions,
+                "atomic_actions_count": len(all_actions),
+            },
+            error=sub_res.error,
+        )
+
+    reg.register(ToolSpec(
+        "click_and_type",
+        "Safely click an input/search box at [x, y], verify target focus, and type literal text in one step (submit defaults to false; only set submit=true when user explicitly intends to search/submit, NEVER for chat drafts). Aborts immediately on window switch, yield, or cancel.",
+        {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                **point_properties,
+                "text": {"type": "string"},
+                "submit": {"type": "boolean"},
+                "clear_first": {"type": "boolean"},
+                "as_draft": {"type": "boolean"},
+            },
+        },
+        _h_click_and_type,
+        side_effect=True,
+        progress_label="正在点击并输入",
+    ))
+    reg.register(ToolSpec(
+        "type_and_enter",
+        "Type literal text into the currently focused input box and optionally press Enter (submit defaults to false; NEVER set submit=true for chat drafts). Verifies foreground window before pressing Enter.",
+        {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": {"type": "string"},
+                "submit": {"type": "boolean"},
+                "clear_first": {"type": "boolean"},
+                "as_draft": {"type": "boolean"},
+            },
+        },
+        _h_type_and_enter,
+        side_effect=True,
+        progress_label="正在输入并提交",
+    ))
 
     # ── 5. Files & Documents ───────────────────────────────────────────────
 
@@ -1202,5 +2106,5 @@ def build_default_tool_registry(
             on_draft_preview(draft, msg or "已生成草稿")
         return ToolResult(True, "replied", verified=True, data={"message": msg, "draft": draft})
 
-    reg.register(ToolSpec("reply_user", "Finish the turn with a concise Chinese reply, ask for clarification, or present a draft message.", {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}, "draft": {"type": "string"}}}, _h_reply_user))
+    reg.register(ToolSpec("reply_user", "Finish the turn with a concise Chinese reply, ask for clarification, or present a draft message.", {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}, "draft": {"type": "string"}, "outcome": {"type": "string", "enum": ["completed", "partial", "failed"], "description": "For actions, partial or failed if any requested step remains unfinished."}}}, _h_reply_user))
     return reg

@@ -1285,6 +1285,13 @@ class ScreenExecutor:
         focus_cls = _win_text(_user32.GetClassNameW, focus_h).lower()
         if "edit" in focus_cls and (int(_user32.GetWindowLongW(ctypes.wintypes.HWND(focus_h), GWL_STYLE)) & ES_PASSWORD):
             return False, "not_sent:password_field_forbidden"
+        if self.uia is not None and hasattr(self.uia, "focused_element_info"):
+            try:
+                fi = self.uia.focused_element_info() or {}
+                if isinstance(fi, dict) and fi.get("ok") and fi.get("is_password"):
+                    return False, "not_sent:password_field_forbidden"
+            except Exception:
+                pass
         return True, ""
 
     def type_text(
@@ -1298,6 +1305,8 @@ class ScreenExecutor:
         confirm_uia_fill: Optional[Callable[[WindowTargetSnapshot, str, str], bool]] = None,
         is_draft: bool = False,
         allow_overwrite_selected: bool = False,
+        chunk_size: int = 6,
+        recipient_check_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> ExecutionResult:
         eff_gate = gate or self.gate
         if token is not None:
@@ -1367,12 +1376,17 @@ class ScreenExecutor:
             self.submitter.grant_authorization(1, snap.hwnd, "前景键盘输入", kind="keyboard")
         if token is not None:
             check(token)
-        ok_k, n_sent, k_reason = self.submitter.submit_text_chunked(
-            token=token or (eff_gate.token if eff_gate else _DummyEvent()),
-            target_hwnd=snap.hwnd,
-            target_pid=snap.pid,
-            text=text,
-        )
+        submit_kw: Dict[str, Any] = {
+            "token": token or (eff_gate.token if eff_gate else _DummyEvent()),
+            "target_hwnd": snap.hwnd,
+            "target_pid": snap.pid,
+            "text": text,
+        }
+        if chunk_size != 6 or recipient_check_fn is not None:
+            submit_kw["chunk_size"] = max(1, int(chunk_size))
+            if recipient_check_fn is not None:
+                submit_kw["recipient_check_fn"] = recipient_check_fn
+        ok_k, n_sent, k_reason = self.submitter.submit_text_chunked(**submit_kw)
         return self._record(
             "type",
             ExecutionResult(
@@ -1690,7 +1704,7 @@ class ScreenAgent:
             )
             if bw_hits:
                 return [self._attach_window_snapshot(h) for h in bw_hits]
-        if not allow_vlm:
+        if not allow_vlm or self.model is None:
             return []
         check(token)
         rem = (deadline - time.monotonic()) if deadline is not None else self.vlm_step_timeout_s

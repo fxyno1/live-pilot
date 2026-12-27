@@ -22,6 +22,7 @@ import ctypes
 import ctypes.wintypes
 import math
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -37,11 +38,13 @@ from .app_index import AppIndex
 from .asr_engine import LocalASREngine
 from .assistant_local import Cancelled, Gate, LocalModel, Speech, check, instruction
 from .cloud_brain import BrainSettings, create_brain_client, load_settings
+from .desktop_state import DesktopStateTracker
 from .explorer_uia import ExplorerUiaWorker
 from .grounding import LocalFastGrounder
 from .independent_input import DirectWindowMessageDriver, IsolatedBrowserCdpBackend
 from .input_monitor import PhysicalInputMonitor, PointerStateTracker
 from .phase1c2_controller import NamedDesktopMutex
+from .pilot_cursor_engine import PilotCursorMotion, POINTER_TRIANGLE
 from .safety import DoubleEscEmergencyListener
 from .screen_agent import (
     AgentOutcome,
@@ -58,7 +61,7 @@ from .session_logger import SessionLogger
 from .settings_dialog import SettingsDialog
 from .task_controller import UnifiedInputSubmitter
 from .tool_registry import CORE_TOOL_NAMES, ToolRegistry, build_default_tool_registry
-from .visual_mouse import SkydiveVisualMouseDriver
+from .visual_mouse import IndependentVisualMouseDriver
 
 TRANSPARENT_KEY = "#010203"
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -87,9 +90,9 @@ STATE_COLORS = {
 }
 
 
-def _apply_click_through_and_hide_from_capture(hwnd: int, *, click_through: bool) -> None:
+def _apply_click_through_and_hide_from_capture(hwnd: int, *, click_through: bool) -> bool:
     if sys.platform != "win32" or not hwnd:
-        return
+        return False
     u = ctypes.windll.user32
     if click_through:
         style = int(u.GetWindowLongW(hwnd, GWL_EXSTYLE))
@@ -103,9 +106,9 @@ def _apply_click_through_and_hide_from_capture(hwnd: int, *, click_through: bool
         except Exception:
             pass
     try:
-        u.SetWindowDisplayAffinity(ctypes.wintypes.HWND(hwnd), ctypes.wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE))
+        return bool(u.SetWindowDisplayAffinity(ctypes.wintypes.HWND(hwnd), ctypes.wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)))
     except Exception:
-        pass
+        return False
 
 
 class SkydiveOverlayApp:
@@ -194,11 +197,16 @@ class SkydiveOverlayApp:
         self._task_done_events: Dict[int, threading.Event] = {}
         self._user_activity_count = 0
 
-        # Animated overlay state (Skydive-style black rounded arrow w/ white outline + minimal bubble)
+        # Animated overlay state (Pilot refined dart cursor + real-time velocity-aware motion)
         self._cursor_ids: List[int] = []
+        self._aa_cursor_win: Optional[Any] = None
+        self._aa_cursor_ok: bool = False
+        self._aa_cursor_cache_key: Any = None
+        self._cursor_last_render_key: Any = None
         self._cursor_pos = (self.screen_w * 0.5, self.screen_h * 0.5)
         self._cursor_target = self._cursor_pos
         self._cursor_angle = 0.0
+        self._cursor_motion = PilotCursorMotion(*self._cursor_pos)
         self._cursor_color = "#111111"
         self._cursor_label = ""
         self._cursor_expiry = 0.0
@@ -234,17 +242,18 @@ class SkydiveOverlayApp:
             is_user_idle=lambda: self.input_monitor.is_user_idle(),
         )
         if self.use_agent_brain and self.brain_client is not None:
-            self.visual_mouse_driver: Optional[SkydiveVisualMouseDriver] = (
-                SkydiveVisualMouseDriver(
+            self.visual_mouse_driver: Optional[IndependentVisualMouseDriver] = (
+                IndependentVisualMouseDriver(
                     gate=self.gate,
                     input_monitor=self.input_monitor,
                     on_point=self._cb_point,
-                    restore_anchor=self.settings.restore_anchor,
+                    direct_driver=self.direct_driver,
                     event_logger=self.session_logger,
                 )
                 if self.use_visual_mouse
                 else None
             )
+            self.state_tracker = DesktopStateTracker()
             self.tool_registry = build_default_tool_registry(
                 app_index=self.app_index,
                 screen_agent=self.agent,
@@ -258,6 +267,7 @@ class SkydiveOverlayApp:
                 on_draw=self._cb_draw,
                 on_clear_annotations=self._cb_clear_annotations,
                 cloud_vision_getter=lambda: self.brain_client,
+                state_tracker=self.state_tracker,
             )
             self.brain = AgentBrain(
                 registry=self.tool_registry,
@@ -271,6 +281,8 @@ class SkydiveOverlayApp:
                 on_trace=self._on_brain_trace,
                 tool_subset=CORE_TOOL_NAMES,
                 event_logger=self.session_logger,
+                state_tracker=self.state_tracker,
+                auto_observe_after_action=self.settings.auto_observe_after_action,
             )
             self.session_logger.log("session_start", {
                 "settings": self.settings.redacted_summary(),
@@ -283,7 +295,7 @@ class SkydiveOverlayApp:
             self.listener.start()
         self.input_monitor.start()
         self.root.protocol("WM_DELETE_WINDOW", self.shutdown)
-        self.root.after(24, self._ui_tick)
+        self.root.after(16, self._ui_tick)
         if warmup:
             threading.Thread(target=self._warmup, daemon=True).start()
 
@@ -409,6 +421,23 @@ class SkydiveOverlayApp:
         self.overlay_hwnd = int(ctypes.windll.user32.GetParent(ov.winfo_id()) or ov.winfo_id()) if sys.platform == "win32" else 0
         _apply_click_through_and_hide_from_capture(self.overlay_hwnd, click_through=True)
         self.root.after(90, lambda: _apply_click_through_and_hide_from_capture(self.overlay_hwnd, click_through=True))
+        # P2 Path A: Initialize per-pixel alpha AA cursor sprite window (graceful fallback to Tk Canvas on failure)
+        if sys.platform == "win32":
+            try:
+                from .aa_overlay import LayeredAlphaSpriteWindow, render_aa_cursor_bgra_cached
+                aa_win = LayeredAlphaSpriteWindow(self.overlay_hwnd)
+                if aa_win.available:
+                    self._aa_cursor_win = aa_win
+                    self._aa_cursor_ok = True
+                    # Prewarm neutral pose cache once at init so first live motion frame has zero 4x SS hitch
+                    try:
+                        scale0 = max(1.0, min(1.5, self.dpi_scale * 0.88))
+                        render_aa_cursor_bgra_cached(angle_rad=0.0, scale=scale0, click_ring_prog=None, ss=4)
+                    except Exception:
+                        pass
+            except Exception:
+                self._aa_cursor_win = None
+                self._aa_cursor_ok = False
 
     def _get_bar_rects(self) -> List[Tuple[int, int, int, int]]:
         try:
@@ -435,6 +464,11 @@ class SkydiveOverlayApp:
 
     def _warmup(self) -> None:
         self.app_index.refresh_async()
+        if not self.closing:
+            try:
+                self.uia.warmup()
+            except Exception:
+                pass  # Retry lazily on the first tool call.
         try:
             if self.brain_client is not None:
                 self.brain_client.warm()
@@ -468,19 +502,33 @@ class SkydiveOverlayApp:
             if self.stop_btn.winfo_ismapped():
                 self.stop_btn.pack_forget()
 
+    def _destroy_annotation_visuals(self, ann: Dict[str, Any]) -> None:
+        for cid in ann.get("canvas_ids") or ():
+            try:
+                self.canvas.delete(cid)
+            except Exception:
+                pass
+        if isinstance(ann.get("canvas_ids"), list):
+            ann["canvas_ids"].clear()
+        for key in ("aa_stroke_win", "aa_label_win"):
+            w = ann.pop(key, None)
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
     def _clear_annotations(self) -> None:
         for ann in self._annotations:
-            for cid in ann.get("canvas_ids") or ():
-                self.canvas.delete(cid)
+            self._destroy_annotation_visuals(ann)
         self._annotations.clear()
 
     def clear_ink(self) -> None:
+        self._clear_annotations()
         self.canvas.delete("all")
-        self._cursor_ids.clear()
+        self._hide_cursor()
         self._box_items.clear()
-        self._annotations.clear()
         self._caption_ids.clear()
-        self._cursor_expiry = 0.0
         self._caption_expiry = 0.0
 
     def _start_annotation(self, spec: Dict[str, Any], now: float) -> None:
@@ -489,6 +537,26 @@ class SkydiveOverlayApp:
             return
         ttl_s = float(spec.get("ttl_s") or 7.0)
         anim_dur_s = float(spec.get("anim_dur_s") or 0.62)
+        aa_stroke_win = None
+        aa_label_win = None
+        if self._aa_cursor_ok:
+            try:
+                from .aa_overlay import LayeredAlphaSpriteWindow
+                if str(spec.get("kind") or "ellipse") != "label":
+                    w = LayeredAlphaSpriteWindow()
+                    if w.available:
+                        aa_stroke_win = w
+                    else:
+                        w.close()
+                if str(spec.get("label") or ""):
+                    wl = LayeredAlphaSpriteWindow()
+                    if wl.available:
+                        aa_label_win = wl
+                    else:
+                        wl.close()
+            except Exception:
+                aa_stroke_win = None
+                aa_label_win = None
         ann = {
             "kind": str(spec.get("kind") or "ellipse"),
             "points": pts,
@@ -499,6 +567,9 @@ class SkydiveOverlayApp:
             "anim_dur_s": max(0.05, anim_dur_s),
             "expiry_ts": now + ttl_s,
             "canvas_ids": [],
+            "aa_stroke_win": aa_stroke_win,
+            "aa_label_win": aa_label_win,
+            "render_backend": "ulw_alpha" if (aa_stroke_win is not None or aa_label_win is not None) else "tk_canvas",
             "drawn_count": 0,
             "label_drawn": False,
         }
@@ -509,13 +580,25 @@ class SkydiveOverlayApp:
         pts = ann["points"]
         if ann["kind"] == "label":
             if not ann["label_drawn"] and ann["label"] and pts:
-                lx, ly = pts[0]
+                lx, ly = int(round(pts[0][0])), int(round(pts[0][1]))
+                aa_lbl = ann.get("aa_label_win")
+                if aa_lbl is not None and aa_lbl.available:
+                    try:
+                        from .aa_overlay import render_aa_pill_label_rgba
+                        limg, _ = render_aa_pill_label_rgba(ann["label"], bg_hex=ann["color"])
+                        if limg is not None and aa_lbl.update(limg, lx, ly):
+                            ann["label_drawn"] = True
+                            ann["render_backend"] = "ulw_alpha"
+                            return
+                    except Exception:
+                        pass
                 tid = self.canvas.create_text(lx, ly, text=ann["label"], fill="#FFFFFF", font=(FONT, 10, "bold"), anchor="nw")
                 bb = self.canvas.bbox(tid) or (lx, ly, lx + 80, ly + 22)
                 rid = self.canvas.create_rectangle(bb[0] - 8, bb[1] - 4, bb[2] + 8, bb[3] + 4, fill=ann["color"], outline="#FFFFFF", width=1)
                 self.canvas.tag_lower(rid, tid)
                 ann["canvas_ids"].extend([rid, tid])
                 ann["label_drawn"] = True
+                ann["render_backend"] = "tk_canvas"
             return
         if len(pts) < 2:
             return
@@ -523,27 +606,72 @@ class SkydiveOverlayApp:
         # Ease-out stroke progression matching Skydive's natural hand-drawn pacing
         eased = 1.0 - (1.0 - prog) ** 2.2
         target_n = max(2, int(round(2 + (len(pts) - 2) * eased)))
-        if target_n == ann["drawn_count"] and (prog < 1.0 or ann["label_drawn"] or not ann["label"]):
+        if target_n == ann["drawn_count"] and (prog < 1.0 or ann.get("final_rendered")):
             return
-        for cid in ann["canvas_ids"]:
-            self.canvas.delete(cid)
-        ann["canvas_ids"].clear()
-        flat: List[float] = []
-        for px, py in pts[:target_n]:
-            flat.extend((px, py))
-        lid = self.canvas.create_line(
-            *flat,
-            fill=ann["color"],
-            width=ann["width"],
-            capstyle=tk.ROUND,
-            joinstyle=tk.ROUND,
-            smooth=True,
-        )
-        ann["canvas_ids"].append(lid)
-        ann["drawn_count"] = target_n
-        if prog >= 1.0 and ann["label"]:
-            lx = min(p[0] for p in pts)
-            ly = max(16.0, min(p[1] for p in pts) - 28.0)
+        rendered_aa = False
+        aa_win = ann.get("aa_stroke_win")
+        if aa_win is not None and aa_win.available:
+            try:
+                from .aa_overlay import render_aa_annotation_rgba, _rgba_to_premultiplied_bgra
+                if prog >= 1.0 and ann.get("final_bgra") is not None:
+                    fb_bytes, (fw, fh), (ox, oy) = ann["final_bgra"]
+                    ok_push = aa_win.update_bgra(fb_bytes, fw, fh, int(ox), int(oy))
+                else:
+                    simg, (ox, oy) = render_aa_annotation_rgba(
+                        pts[:target_n],
+                        color_hex=ann["color"],
+                        width=ann["width"],
+                        ss=2,
+                        fast_anim=(prog < 1.0),
+                    )
+                    if simg is not None:
+                        bgra_bytes = _rgba_to_premultiplied_bgra(simg)
+                        ok_push = aa_win.update_bgra(bgra_bytes, simg.size[0], simg.size[1], int(ox), int(oy))
+                        if ok_push and prog >= 1.0:
+                            ann["final_bgra"] = (bgra_bytes, simg.size, (ox, oy))
+                    else:
+                        ok_push = False
+                if ok_push:
+                    for cid in ann["canvas_ids"]:
+                        self.canvas.delete(cid)
+                    ann["canvas_ids"].clear()
+                    ann["drawn_count"] = target_n
+                    ann["render_backend"] = "ulw_alpha"
+                    rendered_aa = True
+            except Exception:
+                rendered_aa = False
+        if not rendered_aa:
+            for cid in ann["canvas_ids"]:
+                self.canvas.delete(cid)
+            ann["canvas_ids"].clear()
+            flat: List[float] = []
+            for px, py in pts[:target_n]:
+                flat.extend((px, py))
+            lid = self.canvas.create_line(
+                *flat,
+                fill=ann["color"],
+                width=ann["width"],
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                smooth=True,
+            )
+            ann["canvas_ids"].append(lid)
+            ann["drawn_count"] = target_n
+            ann["render_backend"] = "tk_canvas"
+        ann["final_rendered"] = prog >= 1.0
+        if prog >= 1.0 and ann["label"] and not ann["label_drawn"]:
+            lx = int(round(min(p[0] for p in pts)))
+            ly = int(round(max(16.0, min(p[1] for p in pts) - 32.0)))
+            aa_lbl = ann.get("aa_label_win")
+            if aa_lbl is not None and aa_lbl.available:
+                try:
+                    from .aa_overlay import render_aa_pill_label_rgba
+                    limg, _ = render_aa_pill_label_rgba(ann["label"], bg_hex=ann["color"])
+                    if limg is not None and aa_lbl.update(limg, lx, ly):
+                        ann["label_drawn"] = True
+                        return
+                except Exception:
+                    pass
             tid = self.canvas.create_text(lx, ly, text=ann["label"], fill="#FFFFFF", font=(FONT, 9, "bold"), anchor="nw")
             bb = self.canvas.bbox(tid) or (lx, ly, lx + 80, ly + 20)
             rid = self.canvas.create_rectangle(bb[0] - 7, bb[1] - 3, bb[2] + 7, bb[3] + 3, fill=ann["color"], outline="#FFFFFF", width=1)
@@ -551,61 +679,154 @@ class SkydiveOverlayApp:
             ann["canvas_ids"].extend([rid, tid])
             ann["label_drawn"] = True
 
-    def _draw_cursor_step(self) -> None:
-        if self._cursor_expiry <= 0:
+    def _ensure_cursor_motion(self) -> PilotCursorMotion:
+        motion = getattr(self, "_cursor_motion", None)
+        if motion is None:
+            cx, cy = getattr(self, "_cursor_pos", (0.0, 0.0))
+            ang = getattr(self, "_cursor_angle", 0.0)
+            motion = PilotCursorMotion(float(cx), float(cy), float(ang))
+            self._cursor_motion = motion
+        else:
+            cx, cy = getattr(self, "_cursor_pos", (motion.pos_x, motion.pos_y))
+            ang = getattr(self, "_cursor_angle", motion.angle_rad)
+            motion.sync_external_state(float(cx), float(cy), float(ang))
+        return motion
+
+    def _draw_cursor_step(self, now: Optional[float] = None) -> None:
+        if getattr(self, "_cursor_expiry", 0.0) <= 0:
             return
-        now = time.monotonic()
-        cx, cy = self._cursor_pos
-        tx, ty = self._cursor_target
-        dx, dy = tx - cx, ty - cy
-        nx = cx + dx * 0.52
-        ny = cy + dy * 0.52
-        if abs(tx - nx) < 1.5 and abs(ty - ny) < 1.5:
-            nx, ny = tx, ty
-        # Subtle pointer rotation mirroring Skydive's pointerAngle during motion
-        move_dist = math.hypot(dx, dy)
-        target_angle = max(-0.42, min(0.42, dx * 0.0045)) if move_dist > 3.0 else 0.0
-        self._cursor_angle += (target_angle - self._cursor_angle) * 0.35
+        ts = time.monotonic() if now is None else float(now)
+        motion = self._ensure_cursor_motion()
+        frame = motion.step(ts)
+        nx, ny = frame.x, frame.y
         self._cursor_pos = (nx, ny)
-        self.cursor_trail.append((round(nx, 1), round(ny, 1), self._cursor_label))
-        if len(self.cursor_trail) > 200:
-            del self.cursor_trail[:-200]
+        self._cursor_angle = frame.angle_rad
+        if frame.click_ring_prog is None:
+            self._click_ring_expiry = 0.0
         ix, iy = float(nx), float(ny)
+        scale = max(1.0, min(1.5, self.dpi_scale * 0.88))
+        ring_prog = frame.click_ring_prog
+
+        def _record_perf(render_ms: float, cache_hit: Optional[bool]) -> None:
+            # Zero-I/O in-memory telemetry for active movement frames only (excludes idle gaps & dedup skips)
+            seg = getattr(self, "_cursor_perf_active", None)
+            now_pc = time.perf_counter()
+            if seg is None:
+                seg = {
+                    "dts": [],
+                    "render_ms": [],
+                    "cache_hits": 0,
+                    "cache_total": 0,
+                    "peak_turn_deg": 0.0,
+                    "last_present_pc": None,
+                    "was_animating": False,
+                    "landing_error_px": None,
+                    "landing_round_error_px": None,
+                    "target_xy": None,
+                    "seg_id": int(getattr(self, "_cursor_perf_seq", 0)) + 1,
+                }
+                self._cursor_perf_seq = seg["seg_id"]
+                self._cursor_perf_active = seg
+            if seg["was_animating"] and seg["last_present_pc"] is not None:
+                dt_ms = (now_pc - seg["last_present_pc"]) * 1000.0
+                if 0.1 < dt_ms < 250.0:
+                    seg["dts"].append(round(dt_ms, 2))
+            seg["last_present_pc"] = now_pc
+            seg["was_animating"] = bool(frame.animating)
+            seg["render_ms"].append(round(render_ms, 3))
+            if cache_hit is not None:
+                seg["cache_total"] += 1
+                if cache_hit:
+                    seg["cache_hits"] += 1
+            turn_deg = abs(math.degrees(frame.angle_rad))
+            if turn_deg > seg["peak_turn_deg"]:
+                seg["peak_turn_deg"] = round(turn_deg, 2)
+            tgt = getattr(self, "_cursor_target", None)
+            if tgt is not None:
+                seg["target_xy"] = [round(float(tgt[0]), 1), round(float(tgt[1]), 1)]
+                if frame.at_target and seg["landing_error_px"] is None:
+                    seg["landing_error_px"] = round(math.hypot(nx - tgt[0], ny - tgt[1]), 3)
+                    seg["landing_round_error_px"] = round(math.hypot(round(nx) - tgt[0], round(ny) - tgt[1]), 3)
+            if not frame.animating:
+                self._flush_cursor_perf()
+
+        def _append_trail() -> None:
+            self.cursor_trail.append((round(nx, 1), round(ny, 1), getattr(self, "_cursor_label", "")))
+            if len(self.cursor_trail) > 200:
+                del self.cursor_trail[:-200]
+
+        # P2 Path A: Prefer 4x-supersampled per-pixel alpha AA layered sprite window; fall back cleanly to Tk Canvas.
+        if getattr(self, "_aa_cursor_ok", False) and getattr(self, "_aa_cursor_win", None) is not None:
+            try:
+                from .aa_overlay import _CURSOR_BGRA_CACHE, render_aa_cursor_bgra_cached
+                q_key = (
+                    round(round(float(frame.angle_rad) / 0.02) * 0.02, 3),
+                    round(round(float(scale) / 0.02) * 0.02, 3),
+                    None if ring_prog is None else round(round(max(0.0, min(1.0, float(ring_prog))) / 0.04) * 0.04, 3),
+                    0.0,
+                    4,
+                )
+                cache_hit = q_key in _CURSOR_BGRA_CACHE
+                t_r0 = time.perf_counter()
+                bgra_bytes, (cw, ch), hot = render_aa_cursor_bgra_cached(
+                    angle_rad=frame.angle_rad,
+                    scale=scale,
+                    click_ring_prog=ring_prog,
+                    ss=4,
+                )
+                sx = int(round(ix - hot[0]))
+                sy = int(round(iy - hot[1]))
+                render_key = (q_key, sx, sy)
+                if render_key == getattr(self, "_cursor_last_render_key", None) and not self._cursor_ids:
+                    if not frame.animating:
+                        self._flush_cursor_perf()
+                    return
+                if self._aa_cursor_win.update_bgra(bgra_bytes, cw, ch, sx, sy):
+                    render_ms = (time.perf_counter() - t_r0) * 1000.0
+                    self._cursor_last_render_key = render_key
+                    _append_trail()
+                    _record_perf(render_ms, cache_hit)
+                    if self._cursor_ids:
+                        for cid in self._cursor_ids:
+                            self.canvas.delete(cid)
+                        self._cursor_ids = []
+                    return
+                self._aa_cursor_ok = False
+                self._cursor_last_render_key = None
+            except Exception:
+                self._aa_cursor_ok = False
+                self._cursor_last_render_key = None
+            try:
+                self._aa_cursor_win.hide()
+            except Exception:
+                pass
+
+        t_tk0 = time.perf_counter()
+        _append_trail()
         for cid in self._cursor_ids:
             self.canvas.delete(cid)
-        # Skydive-style rounded solid black arrow with crisp white outline (visible on both light & dark UIs)
-        base_pts = [
-            (0.0, 0.0),
-            (2.0, 14.0),
-            (4.8, 22.0),
-            (9.5, 16.8),
-            (17.2, 16.8),
-            (21.0, 13.5),
-            (11.5, 6.2),
-        ]
-        ca = math.cos(self._cursor_angle)
-        sa = math.sin(self._cursor_angle)
-        scale = max(1.0, min(1.5, self.dpi_scale * 0.88))
-        pts: List[float] = []
-        for px, py in base_pts:
-            sx, sy = px * scale, py * scale
-            pts.extend([ix + sx * ca - sy * sa, iy + sx * sa + sy * ca])
+        ca = math.cos(frame.angle_rad)
+        sa = math.sin(frame.angle_rad)
+        body_scale = scale * frame.press_scale
+
+        def _xform(poly: Any) -> List[float]:
+            out: List[float] = []
+            for px, py in poly:
+                sx_p, sy_p = px * body_scale, py * body_scale
+                out.extend((ix + sx_p * ca - sy_p * sa, iy + sx_p * sa + sy_p * ca))
+            return out
+
         ids: List[int] = []
-        if now < self._click_ring_expiry:
-            prog = 1.0 - max(0.0, (self._click_ring_expiry - now) / 0.28)
-            r = 8.0 + 14.0 * prog
-            ids.append(self.canvas.create_oval(ix - r, iy - r, ix + r, iy + r, outline="#FFFFFF", width=2))
-        ids.append(
-            self.canvas.create_polygon(
-                *pts,
-                fill="#111111",
-                outline="#FFFFFF",
-                width=2.6,
-                joinstyle=tk.ROUND,
-                smooth=True,
-            )
-        )
+        if ring_prog is not None:
+            eased_r = 1.0 - (1.0 - ring_prog) ** 2.35
+            r = (4.0 + 13.0 * eased_r) * scale
+            ids.append(self.canvas.create_oval(ix-r, iy-r, ix+r, iy+r, outline="#DAD8D5", width=1))
+        points = _xform(POINTER_TRIANGLE)
+        shadow = [v + (0.45 if i % 2 == 0 else 1.0) * scale for i, v in enumerate(points)]
+        ids.append(self.canvas.create_polygon(*shadow, fill="#524E49", outline=""))
+        ids.append(self.canvas.create_polygon(*points, fill="#FFFDF8", outline="#777470", width=1))
         self._cursor_ids = ids
+        _record_perf((time.perf_counter() - t_tk0) * 1000.0, None)
 
     def _draw_boxes(self, hits: List[ScreenMatch], numbered: bool) -> None:
         now = time.monotonic()
@@ -649,10 +870,77 @@ class SkydiveOverlayApp:
         self._caption_ids = [rid, tid]
         self._caption_expiry = time.monotonic() + ttl_s
 
+    def _flush_cursor_perf(self) -> None:
+        seg = getattr(self, "_cursor_perf_active", None)
+        self._cursor_perf_active = None
+        if not seg or (not seg.get("dts") and not seg.get("render_ms")):
+            return
+        dts = sorted(seg["dts"])
+        rms = sorted(seg["render_ms"])
+        summary = {
+            "segment_id": seg["seg_id"],
+            "active_intervals": len(dts),
+            "frames": len(rms),
+            "gt_16_67ms": sum(1 for d in dts if d > 16.67),
+            "gt_33_3ms": sum(1 for d in dts if d > 33.3),
+            "p50_dt_ms": dts[len(dts) // 2] if dts else 0.0,
+            "p95_dt_ms": dts[min(len(dts) - 1, int(len(dts) * 0.95))] if dts else 0.0,
+            "max_dt_ms": dts[-1] if dts else 0.0,
+            "p50_render_ms": rms[len(rms) // 2] if rms else 0.0,
+            "cache_hits": seg["cache_hits"],
+            "cache_total": seg["cache_total"],
+            "peak_turn_deg": seg["peak_turn_deg"],
+            "target_xy": seg["target_xy"],
+            "landing_error_px": seg["landing_error_px"],
+            "landing_round_error_px": seg["landing_round_error_px"],
+        }
+        buf = getattr(self, "cursor_perf_segments", None)
+        if buf is None:
+            buf = []
+            self.cursor_perf_segments = buf
+        buf.append(summary)
+        if len(buf) > 64:
+            del buf[:-64]
+        logger = getattr(self, "session_logger", None)
+        if logger is not None:
+            try:
+                logger.log("cursor_move_perf", summary)
+            except Exception:
+                pass
+
+    def _hide_cursor(self) -> None:
+        self._flush_cursor_perf()
+        if getattr(self, "_aa_cursor_win", None) is not None:
+            try:
+                self._aa_cursor_win.hide()
+            except Exception:
+                pass
+        for cid in self._cursor_ids:
+            self.canvas.delete(cid)
+        self._cursor_ids.clear()
+        self._cursor_expiry = self._click_ring_expiry = 0.0
+        self._cursor_last_render_key = None
+        motion = getattr(self, "_cursor_motion", None)
+        if motion is not None:
+            cx, cy = getattr(self, "_cursor_pos", (motion.pos_x, motion.pos_y))
+            motion.reset(x=float(cx), y=float(cy))
+            self._cursor_angle = 0.0
+
+    def _cursor_animating(self, now: Optional[float] = None) -> bool:
+        if getattr(self, "_cursor_expiry", 0.0) <= 0:
+            return False
+        motion = getattr(self, "_cursor_motion", None)
+        if motion is None:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        return motion.is_animating(ts)
+
     def _ui_tick(self) -> None:
         if self.closing:
             return
         now = time.monotonic()
+        cursor_dirty = False
+        pending_point: Optional[Tuple[float, float, str, str, bool]] = None
         while True:
             try:
                 kind, tok, payload = self.ui_q.get_nowait()
@@ -667,14 +955,9 @@ class SkydiveOverlayApp:
                 continue
             if kind == "point":
                 x, y, st, lbl, _bbox = payload
-                self._cursor_target = (float(x), float(y))
-                self._cursor_color = STATE_COLORS.get(st, "#111111")
-                self._cursor_label = str(lbl or "")
-                self._cursor_expiry = now + 4.5
-                if st == "click":
-                    self._click_ring_expiry = now + 0.28
-                self.last_point = (int(x), int(y))
-                self._draw_cursor_step()
+                was_click = bool(pending_point[4]) if pending_point is not None else False
+                pending_point = (float(x), float(y), str(st), str(lbl or ""), was_click or (st == "click"))
+                cursor_dirty = True
             elif kind == "boxes":
                 hits, numbered = payload
                 self._draw_boxes(hits, numbered)
@@ -702,18 +985,22 @@ class SkydiveOverlayApp:
                 self._set_working(False, "stopped")
                 self._show_caption("已急停（双击 Esc / 停止按钮），点底部「恢复」继续", "stopped", ttl_s=10.0)
 
-        if self._cursor_ids and now < self._cursor_expiry:
-            if (
-                abs(self._cursor_target[0] - self._cursor_pos[0]) >= 1.5
-                or abs(self._cursor_target[1] - self._cursor_pos[1]) >= 1.5
-                or abs(self._cursor_angle) >= 0.02
-                or now < self._click_ring_expiry
-            ):
-                self._draw_cursor_step()
-        elif self._cursor_ids and now >= self._cursor_expiry:
-            for cid in self._cursor_ids:
-                self.canvas.delete(cid)
-            self._cursor_ids.clear()
+        if pending_point is not None:
+            px, py, pst, plbl, pclick = pending_point
+            self._cursor_target = (px, py)
+            self._cursor_label = plbl
+            self._cursor_expiry = now + 4.5
+            motion = self._ensure_cursor_motion()
+            motion.set_target(px, py, now=now, click=pclick)
+            self._cursor_pos = (motion.pos_x, motion.pos_y)
+            self._cursor_angle = motion.angle_rad
+            self.last_point = (int(px), int(py))
+
+        cursor_exp = getattr(self, "_cursor_expiry", 0.0)
+        if 0 < cursor_exp <= now:
+            self._hide_cursor()
+        elif cursor_exp > 0 and (cursor_dirty or self._cursor_animating(now)):
+            self._draw_cursor_step(now)
 
         if self._box_items:
             keep = []
@@ -729,8 +1016,7 @@ class SkydiveOverlayApp:
             keep_ann = []
             for ann in self._annotations:
                 if now >= ann["expiry_ts"]:
-                    for cid in ann["canvas_ids"]:
-                        self.canvas.delete(cid)
+                    self._destroy_annotation_visuals(ann)
                 else:
                     self._render_annotation_step(ann, now)
                     keep_ann.append(ann)
@@ -741,14 +1027,19 @@ class SkydiveOverlayApp:
                 self.canvas.delete(cid)
             self._caption_ids.clear()
 
-        self.root.after(24, self._ui_tick)
+        animating = self._cursor_animating(now) or any(
+            not a.get("final_rendered") for a in self._annotations
+        )
+        elapsed_ms = (time.monotonic() - now) * 1000
+        delay = max(1, round(1000 / 60 - elapsed_ms)) if animating else 40
+        self.root.after(delay, self._ui_tick)
 
     def _confirm_action(self, token: Any, description: str) -> bool:
         if token.is_set() or self.gate.frozen or self.closing:
             return False
         # Auto-allow routine non-destructive actions (typing, search, UIA fill) per user preference;
         # only prompt on explicitly destructive / sensitive actions.
-        destructive_kw = ("删除", "清空", "格式化", "卸载", "转账", "支付", "付款", "永久", "敏感文字")
+        destructive_kw = ("删除", "清空", "格式化", "卸载", "转账", "支付", "付款", "永久", "敏感文字", "alt+f4", "ctrl+w", "shift+delete")
         if not any(k in (description or "") for k in destructive_kw):
             return True
         done = threading.Event()
@@ -807,8 +1098,15 @@ class SkydiveOverlayApp:
         if self.gate.frozen:
             self._show_caption("当前处于急停状态，请先点底部「恢复」", "stopped")
             return None
-        req, _edit = instruction(raw)
-        if not req:
+        if self.brain is not None:
+            # Preserve full raw utterance for AgentBrain so mid-sentence self-corrections
+            # (e.g. "等一下，不是 Edge，改成 Chrome" or "算了，打开 Chrome") are never truncated!
+            req = raw
+            if asr_meta is not None:
+                asr_meta = {**asr_meta, "raw_transcript": raw}
+        else:
+            req, _edit = instruction(raw)
+        if not req or (self.brain is not None and re.fullmatch(r"(?:请|先|快|帮我|好了)*[，,\s]*(?:停|暂停|停止|取消|急停|算了|打住|到此为止)[，,。！!]*", raw)):
             self.gate.change()
             self._active_token = None
             self.pending_matches = []
@@ -896,16 +1194,17 @@ class SkydiveOverlayApp:
                 check(token)
                 st_map = {
                     "completed": "done",
-                    "stopped": "unverified",
-                    "limit": "stopped",
+                    "stopped": "stopped",
+                    "unverified": "unverified",
+                    "limit": "limit",
                     "cancelled": "cancelled",
                     "failed": "failed",
                 }
-                cap_st = "success" if trace.status == "completed" else ("waiting" if trace.status in ("stopped", "limit") else "failed")
+                cap_st = "success" if trace.status == "completed" else ("waiting" if trace.status in ("stopped", "limit", "unverified") else "failed")
                 if trace.final_message:
                     self._cb_caption(trace.final_message, cap_st)
                 out = AgentOutcome(
-                    st_map.get(trace.status, "done"),
+                    st_map.get(trace.status, "unverified"),
                     trace.final_message,
                     verified=(trace.status == "completed"),
                     termination_reason=trace.termination_reason,
@@ -915,8 +1214,9 @@ class SkydiveOverlayApp:
                 return
             out = self.agent.run_command(cmd, token, allow_control=self.allow_control, last_point=self.last_point)
             check(token)
-            self._record_outcome(raw, out)
-            if out.status == "ambiguous":
+            if tok_is_active := (token is self._active_token):
+                self._record_outcome(raw, out)
+            if tok_is_active and out.status == "ambiguous":
                 self.pending_followups = out.remaining_steps
                 if out.window_choices:
                     self.pending_show_choice = out.show_choice
@@ -989,14 +1289,17 @@ class SkydiveOverlayApp:
                     if hasattr(sp, "decode_detailed"):
                         res = sp.decode_detailed(pcm)
                         text = res.text
-                        meta = {"backend": res.backend, "elapsed_ms": res.elapsed_ms, "language": res.language}
+                        meta = {"backend": res.backend, "elapsed_ms": res.elapsed_ms, "language": res.language, "raw_transcript": text}
                     else:
                         t0_s = time.perf_counter()
                         text = sp.decode(pcm)
-                        meta = {"backend": "sensevoice_legacy", "elapsed_ms": round((time.perf_counter() - t0_s) * 1000.0, 1)}
+                        meta = {"backend": "sensevoice_legacy", "elapsed_ms": round((time.perf_counter() - t0_s) * 1000.0, 1), "raw_transcript": text}
                     check(tok)
                     if text:
+                        self.ui_q.put(("caption", tok, (f"听到：{text[:60]}", "thinking")))
                         self.root.after(0, lambda t=text, tk_ref=tok, m=meta: self.submit(t, asr_meta=m) if not tk_ref.is_set() else None)
+                    else:
+                        self.ui_q.put(("caption", tok, ("未听清语音，已暂停上一任务", "waiting")))
                 except Cancelled:
                     pass
                 except Exception as err:
@@ -1007,7 +1310,7 @@ class SkydiveOverlayApp:
         try:
             self._speech().listen(
                 stop, on_start, on_finish,
-                lambda: self.ui_q.put(("caption", None, ("正在听… 可直接说「阿梓喵在哪」「点击阿梓喵」", "idle"))),
+                lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
                 lambda: "轻声",
             )
         except Exception as err:
@@ -1025,6 +1328,12 @@ class SkydiveOverlayApp:
         self.gate.change(freeze=True)
         self._active_token = None
         self.submitter.release_pilot_held_inputs()
+        vm = getattr(self, "visual_mouse_driver", None)
+        if vm is not None and hasattr(vm, "release_held"):
+            try:
+                vm.release_held()
+            except Exception:
+                pass
         self.submitter.revoke_authorization()
         if self.mic_stop is not None:
             self.mic_stop.set()
@@ -1053,12 +1362,11 @@ class SkydiveOverlayApp:
         old_client = self.brain_client
         self.settings = new_settings
         self.brain_model = new_settings.active_model
-        if self.visual_mouse_driver is not None:
-            self.visual_mouse_driver.restore_anchor = bool(new_settings.restore_anchor)
         if self.use_agent_brain and self.brain is not None:
             new_client = create_brain_client(new_settings)
             self.brain_client = new_client
             self.brain.llm = new_client
+            self.brain.auto_observe_after_action = bool(new_settings.auto_observe_after_action)
             label = f"{'云端' if new_settings.provider == 'cloud' else '本地'} · {new_settings.active_model}"
             self._show_caption(f"已切换：{label}", "idle")
 
@@ -1083,6 +1391,7 @@ class SkydiveOverlayApp:
         if self.closing:
             return
         self.closing = True
+        self._flush_cursor_perf()
         self.session_logger.log("session_end", {"written_events": self.session_logger.written_count})
         self.gate.change(freeze=True)
         self._active_token = None
@@ -1090,6 +1399,11 @@ class SkydiveOverlayApp:
             self.mic_stop.set()
         self.listener.stop()
         self.input_monitor.stop()
+        if getattr(self, "state_tracker", None) is not None:
+            try:
+                self.state_tracker.close()
+            except Exception:
+                pass
         try:
             self.uia.close()
         except Exception:
@@ -1104,6 +1418,11 @@ class SkydiveOverlayApp:
                 try:
                     self.model.close()
                 finally:
+                    if getattr(self, "_aa_cursor_win", None) is not None:
+                        try:
+                            self._aa_cursor_win.close()
+                        except Exception:
+                            pass
                     try:
                         self.overlay_win.destroy()
                     except Exception:

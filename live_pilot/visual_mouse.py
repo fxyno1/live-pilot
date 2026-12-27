@@ -136,6 +136,7 @@ class VisualMouseResult:
     target_pid: int = 0
     yielded: bool = False
     restored: bool = False
+    partial: bool = False
     error: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -195,6 +196,8 @@ class SkydiveVisualMouseDriver:
             "extra_info": hex(PILOT_INPUT_EXTRA_INFO),
             "error": res.error[:100],
         }
+        if res.extra and "delivery" in res.extra:
+            entry.update(res.extra)
         if res.extra and "anchor" in res.extra:
             entry["anchor"] = res.extra["anchor"]
         with self._lock:
@@ -253,26 +256,52 @@ class SkydiveVisualMouseDriver:
         label: str = "",
         state: str = "hover",
     ) -> Tuple[bool, str]:
-        """Smoothly glide ONLY the overlay AI pointer without moving the real OS cursor."""
+        """Smoothly glide ONLY the overlay AI pointer along a real-time distance-scaled curve."""
         sx, sy = self._last_overlay_xy if self._last_overlay_xy is not None else get_cursor_pos()
-        dist = math.hypot(target_x - sx, target_y - sy)
-        eff_steps = 1 if dist < 8 else max(2, min(steps, int(dist // 110) + 2))
-        for i in range(1, eff_steps + 1):
+        tx, ty = int(target_x), int(target_y)
+        dx, dy = tx - sx, ty - sy
+        dist = math.hypot(dx, dy)
+        if dist < 6.0 or steps <= 1:
             why = self._check_yield(token, baseline_user_events)
             if why:
                 return False, why
-            t = i / eff_steps
-            e = 1.0 - (1.0 - t) ** 3
-            cx = int(round(sx + (target_x - sx) * e))
-            cy = int(round(sy + (target_y - sy) * e))
+            self._last_overlay_xy = (tx, ty)
+            if self.on_point is not None:
+                try:
+                    self.on_point(tx, ty, state, label, (tx - 16, ty - 16, tx + 16, ty + 16))
+                except Exception:
+                    pass
+            return True, ""
+
+        # Real-time duration scales gently with distance; overlay motion blends smoothly without double-lag.
+        cadence_s = max(0.006, min(0.025, float(step_delay_s)))
+        natural_dur = max(0.065, min(0.185, 0.050 + 0.0052 * math.sqrt(dist)))
+        max_dur = max(0.05, cadence_s * max(steps, 12))
+        total_dur = min(natural_dur, max_dur)
+        t0 = time.monotonic()
+        max_iters = max(2, int(math.ceil(total_dur / cadence_s)) + 2)
+
+        for i in range(1, max_iters + 1):
+            why = self._check_yield(token, baseline_user_events)
+            if why:
+                return False, why
+            elapsed = time.monotonic() - t0
+            # Advance by real elapsed time (with minimum step progress if clock granularity is coarse)
+            u = min(1.0, max(i / max_iters, elapsed / total_dur))
+            om = 1.0 - u
+            e = 0.55 * (1.0 - om * om * om) + 0.45 * (3.0 * u * u - 2.0 * u * u * u)
+            at_end = u >= 0.999 or i == max_iters
+            cx = tx if at_end else int(round(sx + dx * e))
+            cy = ty if at_end else int(round(sy + dy * e))
             self._last_overlay_xy = (cx, cy)
             if self.on_point is not None:
                 try:
-                    self.on_point(cx, cy, state if i == eff_steps else "hover", label, (cx - 16, cy - 16, cx + 16, cy + 16))
+                    self.on_point(cx, cy, state if at_end else "hover", label, (cx - 16, cy - 16, cx + 16, cy + 16))
                 except Exception:
                     pass
-            if i < eff_steps:
-                token.wait(step_delay_s)
+            if at_end:
+                break
+            token.wait(cadence_s)
         return True, ""
 
     def _smooth_move(
@@ -560,3 +589,202 @@ def extract_ocr_elements_with_xy(
     # Sort top-to-bottom, left-to-right so top chrome / address bars / buttons come FIRST!
     items.sort(key=lambda it: (it["xy"][1] // 24, it["xy"][0]))
     return items[:limit]
+
+
+class IndependentVisualMouseDriver(SkydiveVisualMouseDriver):
+    """Full-screen Pilot. Reuse the overlay animation, never borrow the OS cursor."""
+    independent = True
+
+    def __init__(self, *, direct_driver=None, **kwargs):
+        super().__init__(**kwargs)
+        from .independent_input import DirectWindowMessageDriver
+        self.direct = direct_driver or DirectWindowMessageDriver()
+        self._held_drag: Optional[Tuple[int, Tuple[int, int]]] = None
+
+    def release_held(self) -> bool:
+        with self._lock:
+            held = self._held_drag
+            self._held_drag = None
+        if held is None:
+            return True
+        child, pos = held
+        try:
+            return bool(self.direct.release_held_mouse(child, pos))
+        except Exception:
+            return False
+
+    def _physical_count(self) -> int:
+        fn = getattr(self.input_monitor, "independent_pointer_activity", None)
+        return fn()[0] if callable(fn) else super()._physical_count()
+
+    def _wait_initial_idle(self, token: Any) -> bool:
+        fn = getattr(self.input_monitor, "independent_pointer_activity", None)
+        if not callable(fn):
+            return super()._wait_initial_idle(token)
+        deadline = time.monotonic() + self.idle_wait_s
+        while fn()[1]:
+            check(token)
+            if self.gate is not None and self.gate.frozen:
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            token.wait(0.04)
+        return True
+
+    def _check_yield(self, token, baseline_user_events):
+        reason = super()._check_yield(token, baseline_user_events)
+        fn = getattr(self.input_monitor, "independent_pointer_activity", None)
+        if not reason and callable(fn) and fn()[1]:
+            return "user_active"
+        return reason
+
+    def _send(self, *args, **kwargs):
+        raise RuntimeError("System mouse injection disabled")
+
+    def _dispatch(self, op, x, y, token, *, button="left", double=False, label="", delta=0, end=None, steps=12):
+        check(token)
+        xy = (int(x), int(y))
+        root, pid = _target_root_at(*xy)
+
+        def result(ok, reason, yielded=False, partial=False, extra_meta=None):
+            extra = {
+                "delivery": "post_message",
+                "partial": bool(partial),
+                "system_mouse_injected": False,
+            }
+            if extra_meta:
+                extra.update(extra_meta)
+            return self._record(op, VisualMouseResult(
+                ok, "posted_unverified" if ok else reason, end or xy,
+                target_hwnd=root, target_pid=pid, yielded=yielded,
+                partial=bool(partial),
+                error="" if ok else reason,
+                extra=extra,
+            ))
+
+        if not root or not pid:
+            return result(False, "target_unavailable")
+        if is_window_elevated(root, pid):
+            return result(False, "elevated_blocked")
+        target = self.direct.resolve_child_target(root, pid, xy)
+        if not target.ok:
+            return result(False, target.reason)
+        if not self._wait_initial_idle(token):
+            return result(False, "yielded", True)
+        base = self._physical_count()
+        t_anim0 = time.perf_counter()
+        ok, why = self._animate_overlay_to(*xy, token=token, baseline_user_events=base,
+                                           label=label, state="hover" if delta else "click")
+        anim_ms = round((time.perf_counter() - t_anim0) * 1000.0, 1)
+        if not ok:
+            return result(False, why, True, extra_meta={"anim_ms": anim_ms})
+
+        def guard():
+            reason = self._check_yield(token, base)
+            if reason:
+                return False, reason
+            if _target_root_at(*xy) != (root, pid) or self.direct.resolve_child_target(root, pid, xy) != target:
+                return False, "target_changed"
+            return True, ""
+
+        ready, reason = guard()
+        if not ready:
+            return result(False, reason, True, extra_meta={"anim_ms": anim_ms})
+        if end is not None:
+            from .independent_input import (
+                _post_message, _makelparam, _screen_to_client, WM_LBUTTONDOWN, WM_MOUSEMOVE, MK_LBUTTON,
+            )
+            if _target_root_at(*end) != (root, pid):
+                return result(False, "cross_window_drag_unsupported", extra_meta={"anim_ms": anim_ms})
+            t_post0 = time.perf_counter()
+            child, pos = target.child_hwnd, target.local_xy
+            if not _post_message(child, WM_LBUTTONDOWN, MK_LBUTTON, _makelparam(*pos))[0]:
+                return result(False, "drag_down_failed", extra_meta={"anim_ms": anim_ms})
+            with self._lock:
+                self._held_drag = (child, pos)
+            reason = ""
+            try:
+                n = max(2, min(60, int(steps)))
+                for i in range(1, n + 1):
+                    token.wait(0.012)
+                    reason = self._check_yield(token, base)
+                    if reason:
+                        break
+                    pt = tuple(round(a + (b - a) * i / n) for a, b in zip(xy, end))
+                    nxt = _screen_to_client(child, *pt)
+                    if not nxt or _target_root_at(*pt) != (root, pid):
+                        reason = "target_changed"
+                        break
+                    if not _post_message(child, WM_MOUSEMOVE, MK_LBUTTON, _makelparam(*nxt))[0]:
+                        reason = "drag_move_failed"
+                        break
+                    pos = nxt
+                    with self._lock:
+                        self._held_drag = (child, pos)
+                        self._last_overlay_xy = pt
+                    if self.on_point:
+                        self.on_point(*pt, "hover", label, None)
+            finally:
+                with self._lock:
+                    self._held_drag = None
+                released = self.direct.release_held_mouse(child, pos)
+            post_ms = round((time.perf_counter() - t_post0) * 1000.0, 1)
+            did_yield = reason in ("user_active", "yielded", "frozen", "cancelled")
+            return result(
+                not reason and released,
+                reason or "drag_release_failed",
+                yielded=did_yield,
+                partial=bool(reason or not released),
+                extra_meta={
+                    "child_hwnd": int(child or 0),
+                    "child_class": str(getattr(target, "child_class", "") or ""),
+                    "local_xy": list(pos),
+                    "posted": True,
+                    "verified": False,
+                    "anim_ms": anim_ms,
+                    "post_ms": post_ms,
+                },
+            )
+        t_post0 = time.perf_counter()
+        if delta:
+            receipt = self.direct.post_wheel(target, delta, pre_check=guard)
+        else:
+            receipt = self.direct.post_click_sequence(target, button=button, clicks=2 if double else 1, pre_check=guard)
+        post_ms = round((time.perf_counter() - t_post0) * 1000.0, 1)
+        def _safe_int(val: Any) -> int:
+            return int(val) if isinstance(val, int) and not isinstance(val, bool) else 0
+
+        def _safe_str(val: Any) -> str:
+            return val if isinstance(val, str) else ""
+
+        def _safe_xy(val: Any) -> List[int]:
+            if isinstance(val, (tuple, list)) and len(val) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in val):
+                return [int(val[0]), int(val[1])]
+            return [0, 0]
+
+        return result(
+            receipt.ok,
+            receipt.reason,
+            yielded=_safe_str(getattr(receipt, "reason", "")) in ("user_active", "yielded", "frozen", "cancelled"),
+            partial=bool(getattr(receipt, "partial", False) is True),
+            extra_meta={
+                "child_hwnd": _safe_int(getattr(receipt, "child_hwnd", 0)) or _safe_int(getattr(target, "child_hwnd", 0)),
+                "child_class": _safe_str(getattr(receipt, "child_class", "")) or _safe_str(getattr(target, "child_class", "")),
+                "local_xy": _safe_xy(getattr(receipt, "local_xy", None) or getattr(target, "local_xy", None)),
+                "error_code": _safe_int(getattr(receipt, "error_code", 0)),
+                "posted": getattr(receipt, "posted", None) is True or bool(getattr(receipt, "ok", False)),
+                "verified": getattr(receipt, "verified", None) is True,
+                "anim_ms": anim_ms,
+                "post_ms": post_ms,
+            },
+        )
+
+    def click_at(self, x, y, *, token, button="left", double=False, label="", restore_cursor=None):
+        return self._dispatch("click", x, y, token, button=button, double=double, label=label)
+
+    def scroll_at(self, x, y, *, token, direction="down", notches=4):
+        delta = WHEEL_DELTA * max(1, min(15, int(notches))) * (1 if direction == "up" else -1)
+        return self._dispatch("scroll", x, y, token, delta=delta)
+
+    def drag(self, x0, y0, x1, y1, *, token, steps=12):
+        return self._dispatch("drag", x0, y0, token, end=(int(x1), int(y1)), steps=steps, label="拖拽")

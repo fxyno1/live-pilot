@@ -15,12 +15,15 @@ Design & security guarantees:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import socket
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -85,6 +88,17 @@ class BrainSettings:
     vision_enabled: bool = False
     restore_anchor: bool = True
     thinking_mode: str = "low"  # "default" | "disabled" | "low" | "medium" | "high"
+    auto_observe_after_action: bool = True
+
+    def __repr__(self) -> str:
+        key_mask = "***" if self.api_key else ""
+        return (
+            f"BrainSettings(provider={self.provider!r}, ollama_model={self.ollama_model!r}, "
+            f"api_base={self.api_base!r}, api_key={key_mask!r}, "
+            f"cloud_model={self.cloud_model!r}, vision_enabled={self.vision_enabled!r}, "
+            f"restore_anchor={self.restore_anchor!r}, thinking_mode={self.thinking_mode!r}, "
+            f"auto_observe_after_action={self.auto_observe_after_action!r})"
+        )
 
     @property
     def active_model(self) -> str:
@@ -99,6 +113,7 @@ class BrainSettings:
             "vision_enabled": self.vision_enabled,
             "restore_anchor": self.restore_anchor,
             "thinking_mode": self.thinking_mode,
+            "auto_observe_after_action": self.auto_observe_after_action,
         }
 
 
@@ -147,6 +162,7 @@ def load_settings(path: Optional[Path] = None) -> BrainSettings:
         vision_enabled=bool(data.get("vision_enabled", False)),
         restore_anchor=bool(data.get("restore_anchor", True)),
         thinking_mode=tm_raw,
+        auto_observe_after_action=bool(data.get("auto_observe_after_action", True)),
     )
     # Optional environment overrides (never persisted automatically)
     env_base = os.environ.get("LIVE_PILOT_API_BASE", "").strip()
@@ -282,6 +298,7 @@ class OpenAICompatBrainClient:
         vision_enabled: bool = False,
         thinking_mode: str = "low",
         timeout_s: float = 35.0,
+        keep_alive: bool = True,
     ) -> None:
         self.api_base = (api_base or "").strip().rstrip("/")
         self.api_key = (api_key or "").strip()
@@ -290,8 +307,14 @@ class OpenAICompatBrainClient:
         tm = (thinking_mode or "low").strip().lower()
         self.thinking_mode = tm if tm in ("default", "disabled", "low", "medium", "high") else "low"
         self.timeout_s = float(timeout_s)
+        self.keep_alive = bool(keep_alive)
         self._closed = False
         self._last_vram_info: Dict[str, Any] = {"backend": "cloud"}
+        self._conn_lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._conn_key: Optional[Tuple[str, str, int]] = None
+        self._ssl_ctx = ssl.create_default_context()
+        self._last_net_metrics: Dict[str, Any] = {}
 
     def _apply_thinking_params(self, body: Dict[str, Any]) -> None:
         """Attach provider-appropriate thinking/reasoning parameters."""
@@ -316,8 +339,20 @@ class OpenAICompatBrainClient:
             self.model = model
         return 0.0
 
+    def _drop_conn(self) -> None:
+        with self._conn_lock:
+            conn = self._conn
+            self._conn = None
+            self._conn_key = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
         self._closed = True
+        self._drop_conn()
 
     def _sanitize_error(self, msg: str) -> str:
         s = str(msg or "")
@@ -325,32 +360,133 @@ class OpenAICompatBrainClient:
             s = s.replace(self.api_key, "***")
         return s[:220]
 
+    def _post_json_keepalive(self, url: str, payload: bytes, headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        key = (scheme, host, port)
+        req_headers = {**headers, "Connection": "keep-alive"}
+
+        for attempt in range(2):
+            reused = False
+            connect_ms = 0.0
+            with self._conn_lock:
+                if self._conn is not None and self._conn_key == key:
+                    conn = self._conn
+                    conn.timeout = timeout_s
+                    reused = True
+                else:
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                    t_c = time.perf_counter()
+                    if scheme == "https":
+                        conn = http.client.HTTPSConnection(host, port, timeout=timeout_s, context=self._ssl_ctx)
+                    else:
+                        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+                    conn.connect()
+                    connect_ms = round((time.perf_counter() - t_c) * 1000.0, 1)
+                    self._conn = conn
+                    self._conn_key = key
+
+            t_req = time.perf_counter()
+            try:
+                with self._conn_lock:
+                    conn.request("POST", path, body=payload, headers=req_headers)
+                    resp = conn.getresponse()
+                    ttfb_ms = round((time.perf_counter() - t_req) * 1000.0, 1)
+                    t_rd = time.perf_counter()
+                    raw_bytes = resp.read()
+                    read_ms = round((time.perf_counter() - t_rd) * 1000.0, 1)
+                    status = int(resp.status)
+                    reason = str(resp.reason or "")
+                self._last_net_metrics = {
+                    "transport": "keep_alive",
+                    "reused_conn": reused,
+                    "connect_ms": connect_ms,
+                    "ttfb_ms": ttfb_ms,
+                    "read_ms": read_ms,
+                }
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                if status >= 400:
+                    detail = ""
+                    try:
+                        err_json = json.loads(raw)
+                        detail = str((err_json.get("error") or {}).get("message") or self._sanitize_error(raw)[:160])
+                    except Exception:
+                        detail = reason or str(status)
+                    raise RuntimeError(f"HTTP {status}: {self._sanitize_error(detail)}") from None
+                return json.loads(raw)
+            except (http.client.HTTPException, OSError, ssl.SSLError, socket.timeout, TimeoutError) as err:
+                self._drop_conn()
+                err_s = str(err)
+                # Retry once ONLY on transient transport drop/EOF before returning any tool calls
+                if attempt == 0 and (
+                    reused
+                    or "UNEXPECTED_EOF_WHILE_READING" in err_s
+                    or "RemoteDisconnected" in err_s
+                    or "ConnectionResetError" in err_s
+                    or isinstance(err, http.client.BadStatusLine)
+                ):
+                    time.sleep(0.15)
+                    continue
+                raise RuntimeError(f"网络请求失败：{self._sanitize_error(err_s)}") from None
+        raise RuntimeError("网络请求失败：未知错误")
+
     def _post_json(self, body: Dict[str, Any], *, timeout_s: float) -> Dict[str, Any]:
         url = _chat_completions_url(self.api_base)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw)
-        except urllib.error.HTTPError as err:
-            detail = ""
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        # Keep proxy behavior intact: fall back to urllib when system proxy is active or keep_alive=False
+        proxies = urllib.request.getproxies()
+        scheme = (urllib.parse.urlsplit(url).scheme or "https").lower()
+        use_keepalive = self.keep_alive and not proxies.get(scheme) and not proxies.get("all")
+        if use_keepalive:
+            return self._post_json_keepalive(url, payload, headers, timeout_s)
+
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        for attempt in range(2):
+            t_req = time.perf_counter()
             try:
-                err_txt = err.read().decode("utf-8", errors="replace")
-                err_json = json.loads(err_txt)
-                detail = str((err_json.get("error") or {}).get("message") or err_txt[:160])
-            except Exception:
-                detail = err.reason or str(err.code)
-            raise RuntimeError(f"HTTP {err.code}: {self._sanitize_error(detail)}") from None
-        except (urllib.error.URLError, socket.timeout, TimeoutError) as err:
-            raise RuntimeError(f"网络请求失败：{self._sanitize_error(str(err))}") from None
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    ttfb_ms = round((time.perf_counter() - t_req) * 1000.0, 1)
+                    t_rd = time.perf_counter()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    read_ms = round((time.perf_counter() - t_rd) * 1000.0, 1)
+                self._last_net_metrics = {
+                    "transport": "urllib",
+                    "reused_conn": False,
+                    "connect_ms": 0.0,
+                    "ttfb_ms": ttfb_ms,
+                    "read_ms": read_ms,
+                }
+                return json.loads(raw)
+            except urllib.error.HTTPError as err:
+                detail = ""
+                try:
+                    err_txt = err.read().decode("utf-8", errors="replace")
+                    err_json = json.loads(err_txt)
+                    detail = str((err_json.get("error") or {}).get("message") or self._sanitize_error(err_txt)[:160])
+                except Exception:
+                    detail = err.reason or str(err.code)
+                raise RuntimeError(f"HTTP {err.code}: {self._sanitize_error(detail)}") from None
+            except (urllib.error.URLError, socket.timeout, TimeoutError) as err:
+                err_s = str(err)
+                transient = ("UNEXPECTED_EOF_WHILE_READING" in err_s) or ("RemoteDisconnected" in err_s) or ("ConnectionResetError" in err_s)
+                if attempt == 0 and transient:
+                    time.sleep(0.35)
+                    continue
+                raise RuntimeError(f"网络请求失败：{self._sanitize_error(err_s)}") from None
+        raise RuntimeError("网络请求失败：未知错误")
 
     def test_connection(self) -> Tuple[bool, float, str]:
         t0 = time.perf_counter()
@@ -359,15 +495,14 @@ class OpenAICompatBrainClient:
         if not self.api_base:
             return False, 0.0, "请填写 API Base URL"
         try:
-            resp = self._post_json(
-                {
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": "只回复 OK"}],
-                    "max_tokens": 8,
-                    "temperature": 0.0,
-                },
-                timeout_s=15.0,
-            )
+            test_body: Dict[str, Any] = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "只回复 OK"}],
+                "max_tokens": 32 if self.thinking_mode == "disabled" else 256,
+                "temperature": 0.0,
+            }
+            self._apply_thinking_params(test_body)
+            resp = self._post_json(test_body, timeout_s=15.0)
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
             choices = resp.get("choices") or []
             reply = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
@@ -469,6 +604,7 @@ class OpenAICompatBrainClient:
             "reasoning_chars": len(reasoning_text),
             "finish_reason": finish_reason,
             "backend": "cloud",
+            **dict(self._last_net_metrics or {}),
         }
         return tool_calls, content, meta
 
@@ -501,14 +637,14 @@ class OpenAICompatBrainClient:
             "max_tokens": 128,
             "response_format": {"type": "json_object"},
         }
-        if "deepseek" in self.api_base.lower() or "deepseek" in self.model.lower():
-            body["thinking"] = {"type": "disabled"}
+        self._apply_thinking_params(body)
         try:
             resp = self._post_json(body, timeout_s=timeout_s)
         except RuntimeError as err:
             low = str(err).lower()
-            if "thinking" in body and "http 400" in low:
+            if ("thinking" in body or "reasoning_effort" in body) and "http 400" in low:
                 body.pop("thinking", None)
+                body.pop("reasoning_effort", None)
                 resp = self._post_json(body, timeout_s=timeout_s)
             else:
                 raise

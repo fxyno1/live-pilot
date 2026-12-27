@@ -292,6 +292,8 @@ class PhysicalInputMonitor:
         self._modifiers_down: int = 0
         self._other_keys_down: int = 0
         self._total_user_events = 0
+        self._non_motion_count = 0
+        self._last_non_motion_ms = 0.0
         self._total_pilot_events = 0
 
     @property
@@ -370,6 +372,9 @@ class PhysicalInputMonitor:
                 self._last_move_xy = pt_xy
 
             self._total_user_events += 1
+            if category != "move" or self._mouse_buttons_down:
+                self._non_motion_count += 1
+                self._last_non_motion_ms = now
             self._last_category = category
             self._last_user_input_ms = now
 
@@ -459,6 +464,20 @@ class PhysicalInputMonitor:
                 total_pilot_events=self._total_pilot_events,
                 error=self._error,
             )
+
+    def independent_pointer_activity(self) -> Tuple[int, bool]:
+        """Ignore free cursor motion only. Keep keyboard, buttons, wheel and drag priority."""
+        snap = self.snapshot()
+        with self._lock:
+            unhealthy = bool(self.install_hooks and not snap.healthy)
+            active = (
+                unhealthy
+                or snap.mouse_buttons_down
+                or snap.modifiers_down
+                or self._other_keys_down
+                or _now_ms() - self._last_non_motion_ms < self.idle_threshold_ms
+            )
+            return self._non_motion_count, bool(active)
 
     def is_user_idle(self, *, idle_ms: Optional[float] = None, now_ms: Optional[float] = None) -> bool:
         snap = self.snapshot(idle_ms=idle_ms, now_ms=now_ms)
@@ -618,3 +637,98 @@ class SystemCursorVisibilityGuard:
                 except Exception:
                     pass
                 self._initialized = False
+
+
+# ── P3 Diagnostics & Controlled Loopback Self-Check ──────────────────────────
+# Note: Stuck-modifier key-up belongs strictly in `task_controller.py` so the unified
+# input driver remains the single SendInput owner in v0.3+ modules.
+
+
+def diagnose_uipi_error(hwnd: int, pid: int = 0) -> Dict[str, Any]:
+    """Return structured Chinese diagnostics when target window cannot be driven due to UIPI/elevation."""
+    elevated = False
+    try:
+        from .app_index import is_window_elevated
+        elevated = bool(is_window_elevated(int(hwnd), int(pid)))
+    except Exception:
+        pass
+    if elevated:
+        return {
+            "blocked": True,
+            "reason": "uipi_elevated",
+            "message": "目标窗口以管理员权限（高完整性级别）运行，Windows UIPI 拦截了普通权限输入（未强杀进程、未移动系统鼠标）。如需操控，请以相同权限运行或由用户手动操作。",
+        }
+    return {
+        "blocked": False,
+        "reason": "ok",
+        "message": "",
+    }
+
+
+def run_loopback_self_check(
+    monitor: Optional[PhysicalInputMonitor] = None,
+    *,
+    loopback_probe_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Safe zero-movement P3 self-check separating geometry math, listener health, and real loopback.
+
+    - NEVER moves the physical OS cursor.
+    - NEVER claims real loopback passed unless `loopback_probe_fn` actually round-tripped a tagged event;
+      otherwise `real_loopback_status` is honestly reported as `"unmeasured"`.
+    """
+    metrics = get_virtual_screen_metrics()
+    cur = get_physical_cursor_pos()
+    mon_info = get_monitor_info_at_point(cur[0], cur[1]) if cur else {"rect": (0, 0, 1920, 1080), "dpi": 96, "scale": 1.0}
+    test_m = VirtualScreenMetrics(left=-1920, top=-200, width=4480, height=1800)
+    ax_neg, ay_neg = physical_to_virtual_abs(-960, 400, test_m)
+    geometry_ok = 0 <= ax_neg <= 65535 and 0 <= ay_neg <= 65535
+    ax_cur, ay_cur = (physical_to_virtual_abs(cur[0], cur[1], metrics) if cur else (0, 0))
+    monitor_healthy = bool(getattr(monitor, "healthy", False)) if monitor is not None else None
+
+    real_loopback_status = "unmeasured"
+    real_loopback_detail: Dict[str, Any] = {}
+    moved_cursor = False
+    if callable(loopback_probe_fn):
+        try:
+            probe = loopback_probe_fn(PILOT_INPUT_EXTRA_INFO)
+            if not isinstance(probe, dict):
+                real_loopback_status = "failed"
+                real_loopback_detail = {"error": "invalid_probe_result"}
+            else:
+                moved_cursor = bool(probe.get("moved_cursor", False))
+                if probe.get("timed_out"):
+                    real_loopback_status = "timeout"
+                elif probe.get("error"):
+                    real_loopback_status = "failed"
+                elif int(probe.get("echoed_extra_info") or 0) != int(PILOT_INPUT_EXTRA_INFO):
+                    real_loopback_status = "tag_mismatch"
+                elif probe.get("receipt_ok"):
+                    real_loopback_status = "verified"
+                else:
+                    real_loopback_status = "failed"
+                real_loopback_detail = dict(probe)
+        except Exception as exc:
+            real_loopback_status = "failed"
+            real_loopback_detail = {"error": str(exc)[:160]}
+
+    overall_ok = bool(
+        geometry_ok
+        and (monitor_healthy is not False)
+        and (real_loopback_status in ("verified", "unmeasured"))
+        and not moved_cursor
+    )
+    return {
+        "ok": overall_ok,
+        "geometry_ok": bool(geometry_ok),
+        "virtual_screen": {"left": metrics.left, "top": metrics.top, "width": metrics.width, "height": metrics.height},
+        "cursor_pos": list(cur) if cur else None,
+        "cursor_virtual_abs": [ax_cur, ay_cur],
+        "negative_origin_roundtrip_ok": bool(geometry_ok),
+        "negative_origin_sample_abs": [ax_neg, ay_neg],
+        "monitor_info": mon_info,
+        "extra_info_tag": hex(PILOT_INPUT_EXTRA_INFO),
+        "monitor_healthy": monitor_healthy,
+        "real_loopback_status": real_loopback_status,
+        "real_loopback_detail": real_loopback_detail,
+        "self_test_moved_cursor": moved_cursor,
+    }

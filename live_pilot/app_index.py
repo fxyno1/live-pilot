@@ -746,9 +746,14 @@ class AppIndex:
         Used ONLY as read-only context hints for the LLM — NEVER silently rewrites dictation!
         """
         raw_utt = (utterance or "").strip()
-        # Never surface app phonetic hints during explicit literal dictation (e.g. "输入：age").
-        if re.match(r"^(?:请|帮我|给我)?(?:输入|打字|填入|填写)[:：]", raw_utt):
+        # Never surface app phonetic hints during explicit literal dictation (e.g. "输入：age" or "切到记事本，键入：age").
+        if re.match(r"^(?:请|帮我|给我)?(?:输入|打字|填入|填写|键入|听写)[:：]", raw_utt):
             return []
+        dict_m = re.search(r"(?:^|[，,。；;\s])(?:请|帮我|给我)?(?:输入|打字|填入|填写|键入|听写)[:：]", raw_utt)
+        if dict_m is not None:
+            raw_utt = raw_utt[:dict_m.start()].strip()
+            if not raw_utt:
+                return []
         tokens: List[str] = []
         # 1. Stripped full utterance core (handles "关掉微信开发者工具" -> "微信开发者工具" cleanly!)
         stripped = strip_app_wrapper(raw_utt)
@@ -784,9 +789,14 @@ class AppIndex:
             if not nk or nk in stop or len(nk) < 2 or nk in seen_toks:
                 continue
             seen_toks.add(nk)
+            is_short_ascii = len(nk) <= 2 and nk.isascii()
             for cand in self.search_apps(tok, limit=3, exclude_hwnds=exclude_hwnds):
                 if cand.match_score < 0.72:
                     continue
+                if is_short_ascii and not cand.running:
+                    cname_k = norm_key(cand.name)
+                    if not (cname_k == nk or re.search(rf"(?:^|\b){re.escape(tok.lower())}(?:\b|$)", cand.name.lower())):
+                        continue
                 dk = norm_key(_EDITION_SUFFIX_RE.sub("", cand.name)) or cand.exe_name.lower()
                 prev = best.get(dk)
                 if prev is None or cand.match_score > prev.match_score:

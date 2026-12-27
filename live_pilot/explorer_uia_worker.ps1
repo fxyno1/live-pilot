@@ -215,6 +215,229 @@ while ($true) {
         $req = $line | ConvertFrom-Json
         $cmd = [string]$req.cmd
         if ($cmd -eq 'quit') { break }
+        if ($cmd -eq 'uia_focused_element_identity') {
+            $foc = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($null -eq $foc) {
+                $out = [ordered]@{ ok = $false; error = 'no_focused_element' }
+            } else {
+                $fPid = 0; $fHwnd = 0; $fRt = ''; $fCt = ''; $fAid = ''; $fCls = ''
+                $fPw = $false; $fEn = $true; $fOff = $false; $fRo = $false; $fHasVp = $false
+                $fBounds = $null
+                $pCt = ''; $pAid = ''; $pCls = ''; $pRt = ''
+                try { $fPid = [int]$foc.Current.ProcessId } catch {}
+                try { $fHwnd = [int]$foc.Current.NativeWindowHandle } catch {}
+                try {
+                    $rtArr = $foc.GetRuntimeId()
+                    if ($null -ne $rtArr -and $rtArr.Count -gt 0) { $fRt = ($rtArr -join '.') }
+                } catch {}
+                try { $fCt = [string]$foc.Current.ControlType.ProgrammaticName } catch {}
+                try { $fAid = [string]$foc.Current.AutomationId } catch {}
+                try { $fCls = [string]$foc.Current.ClassName } catch {}
+                try { $fPw = [bool]$foc.Current.IsPassword } catch {}
+                try { $fEn = [bool]$foc.Current.IsEnabled } catch {}
+                try { $fOff = [bool]$foc.Current.IsOffscreen } catch {}
+                try {
+                    $r = $foc.Current.BoundingRectangle
+                    if ($null -ne $r -and -not [double]::IsInfinity($r.Left) -and -not [double]::IsNaN($r.Left) -and $r.Width -gt 0 -and $r.Height -gt 0) {
+                        $fBounds = @([int][math]::Round($r.Left), [int][math]::Round($r.Top), [int][math]::Round($r.Right), [int][math]::Round($r.Bottom))
+                    }
+                } catch {}
+                try {
+                    $vpCheck = $null
+                    if ($foc.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpCheck)) {
+                        $fHasVp = $true
+                        try { $fRo = [bool]$vpCheck.Current.IsReadOnly } catch {}
+                    }
+                } catch {}
+                try {
+                    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+                    $par = $walker.GetParent($foc)
+                    if ($null -ne $par) {
+                        try { $pCt = [string]$par.Current.ControlType.ProgrammaticName } catch {}
+                        try { $pAid = [string]$par.Current.AutomationId } catch {}
+                        try { $pCls = [string]$par.Current.ClassName } catch {}
+                        try {
+                            $prt = $par.GetRuntimeId()
+                            if ($null -ne $prt -and $prt.Count -gt 0) { $pRt = ($prt -join '.') }
+                        } catch {}
+                    }
+                } catch {}
+                $isEditable = ($fEn -and -not $fPw -and -not $fRo -and ($fCt -eq 'ControlType.Edit' -or $fCt -eq 'ControlType.Document' -or $fCt -eq 'ControlType.ComboBox') -and $fHasVp)
+                $stableId = if ($fRt) { "pid:$fPid|hwnd:$fHwnd|rt:$fRt|ct:$fCt|aid:$fAid" } else { "pid:$fPid|hwnd:$fHwnd|ct:$fCt|aid:$fAid|cls:$fCls" }
+                $out = [ordered]@{
+                    ok = $true
+                    pid = $fPid
+                    hwnd = $fHwnd
+                    runtime_id = $fRt
+                    control_type = $fCt
+                    automation_id = $fAid
+                    class_name = $fCls
+                    is_password = $fPw
+                    is_enabled = $fEn
+                    is_offscreen = $fOff
+                    is_readonly = $fRo
+                    has_value_pattern = $fHasVp
+                    editable = $isEditable
+                    bounds = $fBounds
+                    parent_control_type = $pCt
+                    parent_automation_id = $pAid
+                    parent_class_name = $pCls
+                    parent_runtime_id = $pRt
+                    empty_aid = ([string]::IsNullOrEmpty($fAid))
+                    identity = $stableId
+                }
+            }
+            [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 4 -Compress))
+            [Console]::Out.Flush()
+            continue
+        }
+        if ($cmd -eq 'uia_set_focused_value') {
+            # Target-bound direct write onto the EXACT verified AutomationElement (never uses SendInput!).
+            # Even if page JS shifts focus to another box inside an `input` event callback,
+            # ValuePattern.SetValue writes ONLY to this element COM reference -> 0 chars spill to B!
+            $expId = if ($null -ne $req.expected_identity) { [string]$req.expected_identity } else { '' }
+            $expRt = if ($null -ne $req.expected_runtime_id) { [string]$req.expected_runtime_id } else { '' }
+            $expAid = if ($null -ne $req.expected_automation_id) { [string]$req.expected_automation_id } else { '' }
+            $expPid = if ($null -ne $req.expected_pid) { [int]$req.expected_pid } else { 0 }
+            $val = if ($null -ne $req.value) { [string]$req.value } else { '' }
+            $clearFirst = if ($null -ne $req.clear_first) { [bool]$req.clear_first } else { $false }
+            $noOverwrite = if ($null -ne $req.no_overwrite) { [bool]$req.no_overwrite } else { $false }
+            $foc = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($null -eq $foc) {
+                $out = [ordered]@{ ok = $false; status = 'recipient_unverifiable'; error = 'no_focused_element' }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            $fPid = 0; $fHwnd = 0; $fRt = ''; $fCt = ''; $fAid = ''; $fCls = ''
+            $fPw = $false; $fEn = $true; $fOff = $false
+            try { $fPid = [int]$foc.Current.ProcessId } catch {}
+            try { $fHwnd = [int]$foc.Current.NativeWindowHandle } catch {}
+            try { $rtArr = $foc.GetRuntimeId(); if ($null -ne $rtArr -and $rtArr.Count -gt 0) { $fRt = ($rtArr -join '.') } } catch {}
+            try { $fCt = [string]$foc.Current.ControlType.ProgrammaticName } catch {}
+            try { $fAid = [string]$foc.Current.AutomationId } catch {}
+            try { $fCls = [string]$foc.Current.ClassName } catch {}
+            try { $fPw = [bool]$foc.Current.IsPassword } catch {}
+            try { $fEn = [bool]$foc.Current.IsEnabled } catch {}
+            try { $fOff = [bool]$foc.Current.IsOffscreen } catch {}
+            $curId = if ($fRt) { "pid:$fPid|hwnd:$fHwnd|rt:$fRt|ct:$fCt|aid:$fAid" } else { "pid:$fPid|hwnd:$fHwnd|ct:$fCt|aid:$fAid|cls:$fCls" }
+            if ($fPw) {
+                $out = [ordered]@{ ok = $false; status = 'password_blocked'; error = 'password_field_forbidden'; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if ($expPid -gt 0 -and $fPid -ne $expPid) {
+                $out = [ordered]@{ ok = $false; status = 'focus_changed'; error = 'pid_changed'; expected_identity = $expId; current_identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if ($expId -and $curId -ne $expId) {
+                $out = [ordered]@{ ok = $false; status = 'focus_changed'; error = 'uia_element_changed'; expected_identity = $expId; current_identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if ($expRt -and $fRt -ne $expRt) {
+                $out = [ordered]@{ ok = $false; status = 'focus_changed'; error = 'runtime_id_changed'; expected_identity = $expId; current_identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if (-not $fEn -or $fOff) {
+                $out = [ordered]@{ ok = $false; status = 'target_unavailable'; error = 'control_disabled_or_offscreen'; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            $vp = $null
+            if (-not $foc.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                $out = [ordered]@{ ok = $false; status = 'value_pattern_unsupported'; error = 'no_value_pattern'; control_type = $fCt; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if ($vp.Current.IsReadOnly) {
+                $out = [ordered]@{ ok = $false; status = 'readonly'; error = 'control_readonly'; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            $existing = ''
+            try { $existing = [string]$vp.Current.Value } catch {
+                $out = [ordered]@{ ok = $false; status = 'recipient_unverifiable'; error = 'uia_input_value_unknown'; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if ($noOverwrite -and $existing.Length -gt 0) {
+                $out = [ordered]@{ ok = $false; status = 'not_empty'; error = 'uia_target_not_empty'; existing_len = $existing.Length; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            if (-not $clearFirst -and $existing.Length -gt 0) {
+                $out = [ordered]@{ ok = $false; status = 'not_empty'; error = 'uia_target_not_empty'; existing_len = $existing.Length; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            $targetVal = $val
+            # Double-check focus didn't shift right before SetValue
+            $foc2 = [System.Windows.Automation.AutomationElement]::FocusedElement
+            $curId2 = ''
+            if ($null -ne $foc2) {
+                $p2=0; $h2=0; $r2=''; $c2=''; $a2=''; $cl2=''
+                try { $p2 = [int]$foc2.Current.ProcessId } catch {}
+                try { $h2 = [int]$foc2.Current.NativeWindowHandle } catch {}
+                try { $ra2 = $foc2.GetRuntimeId(); if ($null -ne $ra2 -and $ra2.Count -gt 0) { $r2 = ($ra2 -join '.') } } catch {}
+                try { $c2 = [string]$foc2.Current.ControlType.ProgrammaticName } catch {}
+                try { $a2 = [string]$foc2.Current.AutomationId } catch {}
+                try { $cl2 = [string]$foc2.Current.ClassName } catch {}
+                $curId2 = if ($r2) { "pid:$p2|hwnd:$h2|rt:$r2|ct:$c2|aid:$a2" } else { "pid:$p2|hwnd:$h2|ct:$c2|aid:$a2|cls:$cl2" }
+            }
+            if ($curId2 -ne $curId) {
+                $out = [ordered]@{ ok = $false; status = 'focus_changed'; error = 'uia_element_changed_before_write'; expected_identity = $curId; current_identity = $curId2 }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            try {
+                $vp.SetValue($targetVal)
+            } catch {
+                $out = [ordered]@{ ok = $false; status = 'outcome_unknown'; outcome_unknown = $true; error = 'uia_set_value_failed'; detail = $_.Exception.Message; identity = $curId }
+                [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
+            }
+            $actualVal = ''
+            $readErr = $false
+            $verified = $false
+            # Chromium/Electron updates its UIA value cache asynchronously over renderer IPC;
+            # poll up to 160ms in short steps until readback matches (never re-writes!).
+            for ($poll = 0; $poll -lt 8; $poll++) {
+                try {
+                    $actualVal = [string]$vp.Current.Value
+                    $readErr = $false
+                    if ($actualVal -ceq $targetVal) {
+                        $verified = $true
+                        break
+                    }
+                } catch {
+                    $readErr = $true
+                }
+                Start-Sleep -Milliseconds 20
+            }
+            # Check focus IMMEDIATELY after SetValue so JS-driven focus drift (e.g. input -> B.focus()) is caught cleanly!
+            $focAfter = [System.Windows.Automation.AutomationElement]::FocusedElement
+            $afterId = ''
+            $afterAid = ''
+            $afterRt = ''
+            if ($null -ne $focAfter) {
+                $pa=0; $ha=0; $ra=''; $ca=''; $aa=''; $cla=''
+                try { $pa = [int]$focAfter.Current.ProcessId } catch {}
+                try { $ha = [int]$focAfter.Current.NativeWindowHandle } catch {}
+                try { $raa = $focAfter.GetRuntimeId(); if ($null -ne $raa -and $raa.Count -gt 0) { $ra = ($raa -join '.') } } catch {}
+                try { $ca = [string]$focAfter.Current.ControlType.ProgrammaticName } catch {}
+                try { $aa = [string]$focAfter.Current.AutomationId } catch {}
+                try { $cla = [string]$focAfter.Current.ClassName } catch {}
+                $afterId = if ($ra) { "pid:$pa|hwnd:$ha|rt:$ra|ct:$ca|aid:$aa" } else { "pid:$pa|hwnd:$ha|ct:$ca|aid:$aa|cls:$cla" }
+                $afterAid = $aa; $afterRt = $ra
+            }
+            $drifted = ($afterId -ne $curId)
+            $out = [ordered]@{
+                ok = ($verified -and -not $drifted)
+                status = $(if ($drifted) { 'focus_changed' } elseif ($verified) { 'uia_verified' } else { 'uia_value_mismatch' })
+                method = 'UIA.FocusedValuePattern'
+                verified = $verified
+                focus_changed = $drifted
+                actual_len = $actualVal.Length
+                expected_len = $targetVal.Length
+                identity = $curId
+                after_identity = $afterId
+                after_automation_id = $afterAid
+                after_runtime_id = $afterRt
+                outcome_unknown = ($readErr -or (-not $verified -and -not $drifted))
+            }
+            [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 4 -Compress))
+            [Console]::Out.Flush()
+            continue
+        }
         $hwndInt = [long]$req.hwnd
         $expectedPid = [int]$req.pid
         $expectedCls = if ($null -ne $req.expected_class) { [string]$req.expected_class } else { '' }

@@ -69,6 +69,7 @@ class SettingsDialog:
         self.api_key_var = tk.StringVar(value="")
         self.vision_var = tk.BooleanVar(value=current.vision_enabled)
         self.anchor_var = tk.BooleanVar(value=current.restore_anchor)
+        self.auto_obs_var = tk.BooleanVar(value=current.auto_observe_after_action)
         self.thinking_var = tk.StringVar(value=current.thinking_mode or "low")
         self.note_var = tk.StringVar(value="选择预设一键填入，或填自定义 OpenAI 兼容接口")
         self.status_var = tk.StringVar(value=f"配置保存于：{SETTINGS_PATH}")
@@ -183,13 +184,19 @@ class SettingsDialog:
         opts = tk.Frame(self.win, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
         opts.pack(fill="x", pady=(sp(8), sp(6)), **pad)
         self.opts_frame = opts
+        tk.Label(
+            opts,
+            text="全屏独立指针直接向窗口投递操作，不移动系统鼠标",
+            bg=CARD_BG, fg=FG,
+            font=(FONT, 8), anchor="w", wraplength=wrap_w, justify="left",
+        ).pack(fill="x", padx=sp(10), pady=(sp(7), sp(2)))
         tk.Checkbutton(
             opts,
-            text="Skydive 双光标自动归位（点击/滚动后立即恢复白色系统鼠标）",
-            variable=self.anchor_var,
+            text="动作后自动回传新画面（减少重复看屏、明显提速）",
+            variable=self.auto_obs_var,
             bg=CARD_BG, fg=FG, selectcolor=INPUT_BG, activebackground=CARD_BG, activeforeground=FG,
             font=(FONT, 8), anchor="w", wraplength=wrap_w, justify="left",
-        ).pack(fill="x", padx=sp(10), pady=sp(7))
+        ).pack(fill="x", padx=sp(10), pady=(sp(2), sp(7)))
 
         # Status line
         self.status_lbl = tk.Label(self.win, textvariable=self.status_var, bg=BG, fg=MUTED, font=(FONT, 8), anchor="w", wraplength=wrap_w, justify="left")
@@ -264,6 +271,7 @@ class SettingsDialog:
             vision_enabled=bool(self.vision_var.get()),
             restore_anchor=bool(self.anchor_var.get()),
             thinking_mode=self.thinking_var.get() or "low",
+            auto_observe_after_action=bool(self.auto_obs_var.get()),
         )
 
     def _test_conn(self) -> None:

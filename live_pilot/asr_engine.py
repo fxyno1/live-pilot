@@ -83,17 +83,19 @@ class LocalASREngine:
         self._lock = threading.Lock()
         self._recognizer: Any = None
         self.backend = self._resolve_backend(backend)
-        self.vad = MicVad()
+        self.vad = MicVad(hangover_ms=640, start_ms=64)
         self.load_ms = 0.0
 
     def _resolve_backend(self, requested: str) -> str:
         avail = available_asr_backends(self.models_root)
+        self.requested_backend = str(requested or "auto")
         if requested and requested != "auto":
             if requested in avail:
                 return requested
             raise FileNotFoundError(f"ASR 模型 {requested} 尚未安装，当前可用：{avail}")
-        # Prefer qwen3-asr if installed, then whisper-turbo, then sensevoice baseline
-        for pref in ("qwen3-asr", "whisper-turbo", "sensevoice"):
+        # Prefer SenseVoice baseline first (sub-100ms, highest measured zh/en accuracy on local CPU);
+        # qwen3-asr and whisper-turbo remain available by explicit selection or fallback.
+        for pref in ("sensevoice", "qwen3-asr", "whisper-turbo"):
             if pref in avail:
                 return pref
         raise FileNotFoundError("未找到任何本地 ASR 模型")
@@ -164,7 +166,13 @@ class LocalASREngine:
             if self.backend == "qwen3-asr" and hw_list:
                 # Re-pass dynamic context hotwords cleanly per utterance via stream options if supported
                 hw_str = ", ".join(str(x).strip() for x in hw_list[:32] if str(x).strip())
-                stream = self._recognizer.create_stream(hotwords=hw_str) if False else self._recognizer.create_stream()
+                if hw_str:
+                    try:
+                        stream = self._recognizer.create_stream(hotwords=hw_str)
+                    except TypeError:
+                        stream = self._recognizer.create_stream()
+                else:
+                    stream = self._recognizer.create_stream()
             else:
                 stream = self._recognizer.create_stream()
             stream.accept_waveform(sample_rate, samples)
