@@ -49,6 +49,7 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
     turn_auto_obs_ms: Dict[str, float] = collections.defaultdict(float)
     turn_inline_wait_ms: Dict[str, float] = collections.defaultdict(float)
     turn_prompt_tokens: Dict[str, List[int]] = collections.defaultdict(list)
+    turn_cached_tokens: Dict[str, int] = collections.defaultdict(int)
     step_tools_by_turn_step: Dict[tuple[str, int], List[str]] = collections.defaultdict(list)
     # Deduplicate model_call strictly by (session_id, turn_id, request_id) with legacy fallback
     model_calls_by_key: Dict[tuple[str, ...], Dict[str, Any]] = {}
@@ -141,6 +142,7 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
                 mc_key = (sid, raw_tid, f"__legacy_step_{step_num}", str(ev.get("ts") or ""))
             llm_ms = float(data.get("llm_ms") or 0.0)
             pt = int(data.get("prompt_tokens") or 0)
+            ct = int(data.get("cached_tokens") or 0)
             t_names = [str(x) for x in (data.get("tool_names") or []) if x]
             t_cnt = int(data.get("tool_calls_count") or len(t_names))
             reused = bool(data.get("reused_conn"))
@@ -152,6 +154,7 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "step": step_num,
                     "llm_ms": llm_ms,
                     "prompt_tokens": pt,
+                    "cached_tokens": ct,
                     "tool_calls_count": t_cnt,
                     "tool_names": t_names,
                     "reused_conn": reused,
@@ -164,6 +167,8 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
                     prev["llm_ms"] = llm_ms
                 if prev["prompt_tokens"] <= 0 and pt > 0:
                     prev["prompt_tokens"] = pt
+                if ct > prev.get("cached_tokens", 0):
+                    prev["cached_tokens"] = ct
                 if not prev["tool_names"] and t_names:
                     prev["tool_names"] = t_names
                 if prev["tool_calls_count"] <= 0 and t_cnt > 0:
@@ -249,6 +254,8 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
         total_llm_ms += lms
         if mc["prompt_tokens"] > 0:
             turn_prompt_tokens[tk].append(mc["prompt_tokens"])
+        if mc.get("cached_tokens", 0) > 0:
+            turn_cached_tokens[tk] += int(mc["cached_tokens"])
         planned_tools_total += mc["tool_calls_count"]
         if mc["reused_conn"]:
             keep_alive_reused += 1
@@ -279,6 +286,8 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
     peak_pts = [max(v) for v in turn_prompt_tokens.values() if v]
     first_pts = [v[0] for v in turn_prompt_tokens.values() if v]
     total_prompt_tokens = sum(sum(v) for v in turn_prompt_tokens.values())
+    total_cached_tokens = sum(turn_cached_tokens.values())
+    prompt_cache_hit_pct = round((total_cached_tokens * 100.0 / total_prompt_tokens), 1) if total_prompt_tokens else 0.0
     hwnd_changes = sum(1 for ev in events if isinstance(ev, dict) and ev.get("event") == "auto_observe" and (ev.get("data") or {}).get("hwnd_changed"))
     title_changes = sum(1 for ev in events if isinstance(ev, dict) and ev.get("event") == "auto_observe" and (ev.get("data") or {}).get("title_changed"))
     focus_changes = sum(1 for ev in events if isinstance(ev, dict) and ev.get("event") == "auto_observe" and (ev.get("data") or {}).get("focus_changed"))
@@ -293,6 +302,7 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
             "model_calls": int(turn_model_calls.get(tk, 0)),
             "llm_ms": round(turn_llm_ms.get(tk, 0.0), 1),
             "prompt_tokens": sum(pts_t),
+            "cached_tokens": int(turn_cached_tokens.get(tk, 0)),
             "reused_conn": int(turn_reused_conn.get(tk, 0)),
             "obs_llm_ms": round(turn_obs_llm_ms.get(tk, 0.0), 1),
             "wfc_llm_ms": round(turn_wfc_llm_ms.get(tk, 0.0), 1),
@@ -355,6 +365,8 @@ def summarize_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
         "avg_first_prompt_tokens": round(statistics.mean(first_pts), 1) if first_pts else 0.0,
         "max_prompt_tokens": max(peak_pts) if peak_pts else 0,
         "total_prompt_tokens": total_prompt_tokens,
+        "total_cached_tokens": total_cached_tokens,
+        "prompt_cache_hit_pct": prompt_cache_hit_pct,
         "vm_total": vm_total,
         "vm_restored": vm_restored,
         "vm_yielded": vm_yielded,
@@ -396,7 +408,8 @@ def print_single_report(s: Dict[str, Any], label: str, recent: int, turn_filter:
     print(
         f"请求/工具/底层动作: {s['total_model_calls']} / {s['total_tool_calls']} / {s['total_atomic_actions']} | "
         f"首动作均耗: {s['avg_first_action_ms']}ms | "
-        f"Prompt Tokens: 首轮均 {s['avg_first_prompt_tokens']} / 峰值 {s['max_prompt_tokens']} / 累计 {s['total_prompt_tokens']}"
+        f"Prompt Tokens: 首轮均 {s['avg_first_prompt_tokens']} / 峰值 {s['max_prompt_tokens']} / 累计 {s['total_prompt_tokens']} | "
+        f"KV缓存命中: {s['total_cached_tokens']} ({s['prompt_cache_hit_pct']}%)"
     )
     if s["status_cnt"]:
         print("轮次状态:", s["status_cnt"])

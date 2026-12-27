@@ -641,5 +641,362 @@ class HeliumScrollAndMemoryOptimizationTests(unittest.TestCase):
             fake_winmm.timeEndPeriod.assert_called_once_with(1)
 
 
+class TestMiniSkydiveUpgradesV064(unittest.TestCase):
+    def test_annotate_click_crosshair_negative_origin_and_immutability(self):
+        import io
+        from live_pilot.desktop_state import CachedFrameRecord
+        from live_pilot.visual_targets import annotate_click_crosshair_jpeg, encode_jpeg_resized
+
+        src_img = Image.new("RGB", (960, 540), (20, 35, 70))
+        orig_jpg = encode_jpeg_resized(src_img, max_edge=960, quality=90)
+        rec = CachedFrameRecord(
+            frame_id=1,
+            state_revision=1,
+            captured_monotonic_ms=10.0,
+            fg_hwnd=100,
+            focus_hwnd=100,
+            fg_title="LeftMonitor",
+            width=1920,
+            height=1080,
+            origin_x=-1920,
+            origin_y=0,
+            vlm_size=(960, 540),
+            vlm_jpeg_bytes=orig_jpg,
+        )
+        # Center of left negative-origin monitor (-960, 540) maps to thumbnail (480, 270)
+        marked_jpg, marker_xy = annotate_click_crosshair_jpeg(rec.vlm_jpeg_bytes, rec, (-960, 540))
+        self.assertEqual(marker_xy, (480, 270))
+        self.assertNotEqual(marked_jpg, orig_jpg)
+        # Original record bytes must remain 100% untouched
+        self.assertEqual(rec.vlm_jpeg_bytes, orig_jpg)
+
+        with Image.open(io.BytesIO(marked_jpg)) as im:
+            # Center pixel stays unobstructed (dark blue, NOT solid red)
+            cr, cg, cb = im.getpixel((480, 270))
+            self.assertLess(cr, 90)
+            self.assertGreater(cb, cr)
+            # Crosshair arm & ring pixels are vividly red
+            ar, ag, ab = im.getpixel((480 + 12, 270))
+            self.assertGreater(ar, 160)
+            self.assertGreater(ar - ab, 60)
+
+        # Out-of-bounds desktop coordinate skips cleanly
+        oob_jpg, oob_xy = annotate_click_crosshair_jpeg(orig_jpg, rec, (500, 500))
+        self.assertIsNone(oob_xy)
+        self.assertEqual(oob_jpg, orig_jpg)
+
+    def test_auto_observe_attaches_crosshair_without_mutating_cached_frame(self):
+        import base64
+        from live_pilot.visual_targets import encode_jpeg_resized
+
+        tracker = DesktopStateTracker()
+        self.addCleanup(tracker.close)
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa, vm = Mock(), Mock(independent=True)
+        sa.active_target = None
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(960, 540), target_hwnd=100, yielded=False, partial=False, error="", extra={})
+        reg = build_default_tool_registry(
+            app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(),
+            recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker,
+        )
+        img_a = Image.new("RGB", (1920, 1080), (18, 28, 52))
+        img_b = Image.new("RGB", (1920, 1080), (24, 40, 80))
+        fr_a = ScreenFrame(image=img_a, jpeg_bytes=encode_jpeg_resized(img_a, max_edge=960, quality=80))
+        fr_b = ScreenFrame(image=img_b, jpeg_bytes=encode_jpeg_resized(img_b, max_edge=960, quality=80))
+        frames = iter([fr_a, fr_b, fr_b, fr_b])
+        last_fr = [fr_a]
+
+        def _cap():
+            try:
+                last_fr[0] = next(frames)
+            except StopIteration:
+                pass
+            return last_fr[0]
+
+        seen_msgs = []
+        step = [0]
+
+        def _chat(msgs, tools, tok, **kw):
+            seen_msgs.append(list(msgs))
+            step[0] += 1
+            if step[0] == 1:
+                return ([{"id": "c1", "function": {"name": "click_at", "arguments": {"x": 960, "y": 540, "space": "desktop"}}}], "", {"wall_ms": 1.0})
+            return ([], "已完成点击。", {"wall_ms": 1.0})
+
+        llm = Mock(model="mock-vlm", supports_vision=True)
+        llm.chat_with_tools.side_effect = _chat
+        brain = AgentBrain(
+            registry=reg, app_index=idx, llm_client=llm, state_tracker=tracker,
+            capture_fn=_cap, auto_observe_after_action=True, attach_initial_frame=True, enable_inline_wait=False,
+        )
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="App"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="App"), \
+             patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+            tr = brain.run_turn("点击中间图标", threading.Event())
+
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(len(seen_msgs), 2)
+        post_msg = seen_msgs[1][-1]
+        parts = post_msg["content"]
+        txt = parts[0]["text"]
+        self.assertIn("红十字", txt)
+        self.assertIn("desktop=(960, 540)", txt)
+        self.assertIn("image=(480, 270)", txt)
+        sent_url = parts[-1]["image_url"]["url"]
+        sent_bytes = base64.b64decode(sent_url.split(",", 1)[1])
+        # Cached record bytes must stay clean (unmarked)
+        self.assertNotEqual(sent_bytes, tracker.last_observed.vlm_jpeg_bytes)
+
+    def test_hysteresis_compaction_prefix_stability_and_cached_tokens(self):
+        from live_pilot.cloud_brain import OpenAICompatBrainClient
+        from live_pilot.visual_targets import encode_jpeg_resized
+        from tools.analyze_logs import summarize_events
+
+        tracker = DesktopStateTracker()
+        self.addCleanup(tracker.close)
+        idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+        sa, vm = Mock(), Mock(independent=True)
+        sa.active_target = None
+        vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(300, 300), target_hwnd=100, yielded=False, partial=False, error="", extra={})
+        reg = build_default_tool_registry(
+            app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(),
+            recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker,
+        )
+        colors = [(20, 20, 20), (80, 20, 20), (20, 110, 20), (20, 20, 150), (160, 160, 20), (200, 50, 180)]
+        fr_list = [
+            ScreenFrame(
+                image=Image.new("RGB", (640, 400), c),
+                jpeg_bytes=encode_jpeg_resized(Image.new("RGB", (640, 400), c), max_edge=640, quality=70),
+            )
+            for c in colors
+        ]
+        f_idx = [0]
+
+        def _cap():
+            fr = fr_list[min(f_idx[0], len(fr_list) - 1)]
+            f_idx[0] += 1
+            return fr
+
+        req_snapshots = []
+        events_logged = []
+
+        class _MemLogger:
+            def log(self, ev, data=None, turn_id=None):
+                events_logged.append({"event": ev, "data": data or {}, "turn_id": turn_id})
+
+        step = [0]
+
+        def _chat(msgs, tools, tok, **kw):
+            req_snapshots.append(list(msgs))
+            step[0] += 1
+            if step[0] <= 4:
+                x = 120 + step[0] * 70
+                return (
+                    [{"id": f"c{step[0]}", "function": {"name": "click_at", "arguments": {"x": x, "y": 200, "space": "desktop"}}}],
+                    "",
+                    {"wall_ms": 10.0, "prompt_tokens": 1000, "cached_tokens": 800 if step[0] in (2, 3, 5) else 0},
+                )
+            return ([], "全部完成。", {"wall_ms": 10.0, "prompt_tokens": 1000, "cached_tokens": 800})
+
+        llm = Mock(model="deepseek-flash", supports_vision=True)
+        llm.chat_with_tools.side_effect = _chat
+        brain = AgentBrain(
+            registry=reg, app_index=idx, llm_client=llm, state_tracker=tracker,
+            capture_fn=_cap, auto_observe_after_action=True, attach_initial_frame=True,
+            enable_inline_wait=False, max_history_images=1, cache_compact_trigger_images=4,
+            event_logger=_MemLogger(),
+        )
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="App"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="App"), \
+             patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+            tr = brain.run_turn("连续点击四次测试缓存前缀", threading.Event())
+
+        self.assertEqual(tr.status, "completed")
+        self.assertEqual(len(req_snapshots), 5)
+
+        def _img_count(ms):
+            return sum(
+                1 for m in ms
+                if m.get("role") == "user" and isinstance(m.get("content"), list)
+                and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            )
+
+        # Hysteresis sequence: 1 -> 2 (exact prefix) -> 3 (exact prefix) -> compact to 1 -> 2 (exact prefix!)
+        self.assertEqual([_img_count(s) for s in req_snapshots], [1, 2, 3, 1, 2])
+        self.assertEqual(req_snapshots[1][:len(req_snapshots[0])], req_snapshots[0])
+        self.assertEqual(req_snapshots[2][:len(req_snapshots[1])], req_snapshots[1])
+        self.assertEqual(req_snapshots[4][:len(req_snapshots[3])], req_snapshots[3])
+
+        mc_events = [e for e in events_logged if e["event"] == "model_call"]
+        self.assertEqual([e["data"]["history_compacted"] for e in mc_events], [False, False, False, True, False])
+        self.assertEqual(mc_events[1]["data"]["cached_tokens"], 800)
+
+        # OpenAICompatBrainClient parses both DeepSeek `prompt_cache_hit_tokens` and OpenAI `prompt_tokens_details.cached_tokens`
+        client = OpenAICompatBrainClient(
+            api_base="https://api.deepseek.com/v1",
+            api_key="sk-test",
+            model="deepseek-flash",
+            vision_enabled=True,
+            thinking_mode="disabled",
+        )
+        self.addCleanup(client.close)
+        with patch.object(client, "_post_json", return_value={
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1200, "prompt_cache_hit_tokens": 960, "completion_tokens": 20},
+        }):
+            _, _, meta_ds = client.chat_with_tools([{"role": "user", "content": "hi"}], [], threading.Event())
+        self.assertEqual(meta_ds["cached_tokens"], 960)
+        with patch.object(client, "_post_json", return_value={
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 750}, "completion_tokens": 15},
+        }):
+            _, _, meta_oa = client.chat_with_tools([{"role": "user", "content": "hi"}], [], threading.Event())
+        self.assertEqual(meta_oa["cached_tokens"], 750)
+
+        # analyze_logs aggregates cached_tokens and prompt_cache_hit_pct
+        summary = summarize_events([
+            {"ts": "2026-12-28T00:00:01", "session_id": "s1", "turn_id": "t1", "event": "model_call",
+             "data": {"request_id": "r1", "step": 1, "llm_ms": 200, "prompt_tokens": 1000, "cached_tokens": 0}},
+            {"ts": "2026-12-28T00:00:02", "session_id": "s1", "turn_id": "t1", "event": "model_call",
+             "data": {"request_id": "r2", "step": 2, "llm_ms": 150, "prompt_tokens": 1000, "cached_tokens": 800}},
+            {"ts": "2026-12-28T00:00:03", "session_id": "s1", "turn_id": "t1", "event": "turn_end",
+             "data": {"status": "completed", "elapsed_ms": 500, "steps_count": 2}},
+        ])
+        self.assertEqual(summary["total_cached_tokens"], 800)
+        self.assertEqual(summary["prompt_cache_hit_pct"], 40.0)
+        self.assertEqual(summary["per_turn"]["t1"]["cached_tokens"], 800)
+
+    def test_auto_observe_transition_sends_mid_640p_and_final_960p_and_static_sends_one(self):
+        import base64
+        import io
+        from live_pilot.visual_targets import encode_jpeg_resized
+
+        def _run_case(frame_seq):
+            tracker = DesktopStateTracker()
+            self.addCleanup(tracker.close)
+            idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+            sa, vm = Mock(), Mock(independent=True)
+            sa.active_target = None
+            vm.click_at.return_value = Mock(ok=True, status="clicked", xy=(400, 300), target_hwnd=100, yielded=False, partial=False, error="", extra={})
+            reg = build_default_tool_registry(
+                app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(),
+                recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker,
+            )
+            it = iter(frame_seq)
+            last = [frame_seq[0]]
+
+            def _cap():
+                try:
+                    last[0] = next(it)
+                except StopIteration:
+                    pass
+                return last[0]
+
+            seen_msgs = []
+            step = [0]
+
+            def _chat(msgs, tools, tok, **kw):
+                seen_msgs.append(list(msgs))
+                step[0] += 1
+                if step[0] == 1:
+                    return ([{"id": "c1", "function": {"name": "click_at", "arguments": {"x": 400, "y": 300, "space": "desktop"}}}], "", {"wall_ms": 1.0})
+                return ([], "完成。", {"wall_ms": 1.0})
+
+            llm = Mock(model="mock-vlm", supports_vision=True)
+            llm.chat_with_tools.side_effect = _chat
+            brain = AgentBrain(
+                registry=reg, app_index=idx, llm_client=llm, state_tracker=tracker,
+                capture_fn=_cap, auto_observe_after_action=True, attach_initial_frame=True, enable_inline_wait=True,
+            )
+            with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+                 patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+                 patch("live_pilot.desktop_state.get_window_title_fast", return_value="App"), \
+                 patch("live_pilot.agent_brain.get_window_title_fast", return_value="App"), \
+                 patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+                brain.run_turn("点开菜单", threading.Event())
+            return seen_msgs[1][-1]["content"]
+
+        def _mk(rgb):
+            im = Image.new("RGB", (1280, 720), rgb)
+            return ScreenFrame(image=im, jpeg_bytes=encode_jpeg_resized(im, max_edge=960, quality=75))
+
+        fr_a, fr_mid, fr_final = _mk((10, 10, 10)), _mk((20, 180, 40)), _mk((240, 240, 240))
+        # Animated transition: initial A -> mid B -> final C (settled)
+        parts_anim = _run_case([fr_a, fr_mid, fr_final, fr_final, fr_final])
+        imgs_anim = [p for p in parts_anim if isinstance(p, dict) and p.get("type") == "image_url"]
+        self.assertEqual(len(imgs_anim), 2)
+        self.assertIn("第 1 张为过渡中 640p 关键帧", parts_anim[0]["text"])
+        self.assertIn("仅对应最后一张最新帧", parts_anim[0]["text"])
+        mid_raw = base64.b64decode(imgs_anim[0]["image_url"]["url"].split(",", 1)[1])
+        with Image.open(io.BytesIO(mid_raw)) as mid_im:
+            self.assertLessEqual(max(mid_im.size), 640)
+
+        # Static/instant change: initial A -> final C -> C -> C (no mid-frame difference)
+        parts_static = _run_case([fr_a, fr_final, fr_final, fr_final, fr_final])
+        imgs_static = [p for p in parts_static if isinstance(p, dict) and p.get("type") == "image_url"]
+        self.assertEqual(len(imgs_static), 1)
+
+    def test_uipi_elevated_blocked_admin_restart_flow(self):
+        from live_pilot.agent_brain import AgentTurnTrace
+        from live_pilot.skydive_overlay_app import (
+            _trace_has_elevated_blocked,
+            build_elevated_restart_command,
+            launch_elevated_restart,
+        )
+
+        tr_blocked = AgentTurnTrace(
+            utterance="关掉任务管理器",
+            model="deepseek-flash",
+            steps=[{"tool": "click_at", "status": "elevated_blocked", "ok": False}],
+        )
+        tr_ok = AgentTurnTrace(
+            utterance="打开记事本",
+            model="deepseek-flash",
+            steps=[{"tool": "launch_application", "status": "launched", "ok": True}],
+        )
+        self.assertTrue(_trace_has_elevated_blocked(tr_blocked))
+        self.assertFalse(_trace_has_elevated_blocked(tr_ok))
+
+        exe, params, cwd = build_elevated_restart_command(argv=[])
+        self.assertIn("LivePilot.pyw", params)
+        self.assertIn("--wait-mutex", params)
+        self.assertTrue(bool(exe) and bool(cwd))
+
+        # ShellExecuteW > 32 succeeds, <= 32 (e.g. UAC cancel / access denied) returns False
+        self.assertTrue(launch_elevated_restart(shell_execute_fn=lambda *a: 42))
+        self.assertFalse(launch_elevated_restart(shell_execute_fn=lambda *a: 5))
+
+        # _restart_as_admin MUST NOT shut down when UAC is cancelled, and MUST shut down when accepted
+        app = object.__new__(SkydiveOverlayApp)
+        app.shutdown = Mock()
+        app._show_caption = Mock()
+        app.session_logger = Mock()
+        with patch("live_pilot.skydive_overlay_app.is_process_elevated", return_value=False), \
+             patch("live_pilot.skydive_overlay_app.launch_elevated_restart", return_value=False):
+            self.assertFalse(app._restart_as_admin())
+            app.shutdown.assert_not_called()
+            app._show_caption.assert_called()
+
+        with patch("live_pilot.skydive_overlay_app.is_process_elevated", return_value=False), \
+             patch("live_pilot.skydive_overlay_app.launch_elevated_restart", return_value=True):
+            self.assertTrue(app._restart_as_admin())
+            app.shutdown.assert_called_once()
+
+        # Already elevated -> never shows admin button and never restarts
+        app2 = object.__new__(SkydiveOverlayApp)
+        app2.admin_btn = Mock()
+        app2.admin_btn.winfo_ismapped.return_value = False
+        app2.shutdown = Mock()
+        with patch("live_pilot.skydive_overlay_app.is_process_elevated", return_value=True):
+            app2._show_admin_restart_button()
+            app2.admin_btn.pack.assert_not_called()
+            self.assertFalse(app2._restart_as_admin())
+            app2.shutdown.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

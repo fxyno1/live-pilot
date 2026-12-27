@@ -111,6 +111,72 @@ def _apply_click_through_and_hide_from_capture(hwnd: int, *, click_through: bool
         return False
 
 
+def is_process_elevated() -> bool:
+    """Return True if the current Windows process already runs with Administrator privileges."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def build_elevated_restart_command(
+    argv: Optional[List[str]] = None,
+    *,
+    executable: Optional[str] = None,
+    script_path: Optional[Path] = None,
+) -> Tuple[str, str, str]:
+    """Build `(exe, params, cwd)` for UAC `ShellExecuteW(..., 'runas', ...)` restart."""
+    launcher = Path(script_path) if script_path is not None else (Path(__file__).resolve().parent.parent / "LivePilot.pyw")
+    exe_path = Path(executable or sys.executable)
+    if exe_path.name.lower() == "python.exe":
+        pyw = exe_path.with_name("pythonw.exe")
+        if pyw.exists():
+            exe_path = pyw
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    extra_args = [str(a) for a in raw_argv if str(a) and str(a) != "--wait-mutex"]
+    extra_args.append("--wait-mutex")
+    if getattr(sys, "frozen", False) and executable is None:
+        params = subprocess.list2cmdline(extra_args)
+        cwd = str(exe_path.parent)
+    else:
+        cmd_args = ["-B", "-X", "utf8", str(launcher), *extra_args]
+        params = subprocess.list2cmdline(cmd_args)
+        cwd = str(launcher.parent)
+    return str(exe_path), params, cwd
+
+
+def launch_elevated_restart(
+    shell_execute_fn: Optional[Any] = None,
+    *,
+    argv: Optional[List[str]] = None,
+    executable: Optional[str] = None,
+    script_path: Optional[Path] = None,
+) -> bool:
+    """Request UAC elevation via `ShellExecuteW(..., 'runas', ...)`. Returns True iff launch succeeded (> 32)."""
+    if sys.platform != "win32" and shell_execute_fn is None:
+        return False
+    exe, params, cwd = build_elevated_restart_command(argv=argv, executable=executable, script_path=script_path)
+    try:
+        fn = shell_execute_fn if shell_execute_fn is not None else ctypes.windll.shell32.ShellExecuteW
+        ret = fn(None, "runas", exe, params, cwd, 1)
+        return int(ret or 0) > 32
+    except Exception:
+        return False
+
+
+def _trace_has_elevated_blocked(trace: Any) -> bool:
+    if trace is None:
+        return False
+    if "elevated_blocked" in str(getattr(trace, "termination_reason", "") or ""):
+        return True
+    for st in getattr(trace, "steps", None) or ():
+        if isinstance(st, dict) and str(st.get("status") or "") == "elevated_blocked":
+            return True
+    return False
+
+
 class SkydiveOverlayApp:
     def __init__(
         self,
@@ -386,6 +452,13 @@ class SkydiveOverlayApp:
         self.stop_btn = tk.Button(
             bar, text="■ 停", command=lambda: self.freeze("button"),
             bg="#EF4444", fg="#FFFFFF", activebackground="#DC2626",
+            relief="flat", font=(FONT, 9, "bold"), padx=sp(8), cursor="hand2",
+        )
+
+        # Shown ONLY when Windows UIPI blocks interaction with an elevated (Administrator) window.
+        self.admin_btn = tk.Button(
+            bar, text="🛡 提权重启", command=self._restart_as_admin,
+            bg="#B45309", fg="#FFFFFF", activebackground="#92400E",
             relief="flat", font=(FONT, 9, "bold"), padx=sp(8), cursor="hand2",
         )
 
@@ -984,6 +1057,8 @@ class SkydiveOverlayApp:
                 self.clear_ink()
                 self._set_working(False, "stopped")
                 self._show_caption("已急停（双击 Esc / 停止按钮），点底部「恢复」继续", "stopped", ttl_s=10.0)
+            elif kind == "show_admin_restart":
+                self._show_admin_restart_button()
 
         if pending_point is not None:
             px, py, pst, plbl, pclick = pending_point
@@ -1034,6 +1109,58 @@ class SkydiveOverlayApp:
         elapsed_ms = (time.monotonic() - now) * 1000
         delay = max(1, round(1000 / 60 - elapsed_ms)) if animating else 40
         self.root.after(delay, self._ui_tick)
+
+    def _show_admin_restart_button(self) -> None:
+        if is_process_elevated():
+            return
+        btn = getattr(self, "admin_btn", None)
+        entry = getattr(self, "entry", None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_ismapped():
+                pack_kw: Dict[str, Any] = {
+                    "side": "right",
+                    "padx": self._sp(3) if hasattr(self, "_sp") else 3,
+                    "pady": self._sp(8) if hasattr(self, "_sp") else 8,
+                }
+                if entry is not None:
+                    pack_kw["before"] = entry
+                btn.pack(**pack_kw)
+        except Exception:
+            pass
+
+    def _restart_as_admin(self) -> bool:
+        if is_process_elevated():
+            btn = getattr(self, "admin_btn", None)
+            if btn is not None:
+                try:
+                    if btn.winfo_ismapped():
+                        btn.pack_forget()
+                except Exception:
+                    pass
+            if hasattr(self, "_show_caption"):
+                try:
+                    self._show_caption("当前已处于管理员权限运行", "idle", ttl_s=4.0)
+                except Exception:
+                    pass
+            return False
+        ok = launch_elevated_restart()
+        logger = getattr(self, "session_logger", None)
+        if logger is not None:
+            try:
+                logger.log("admin_restart", {"ok": bool(ok)})
+            except Exception:
+                pass
+        if ok:
+            self.shutdown()
+            return True
+        if hasattr(self, "_show_caption"):
+            try:
+                self._show_caption("已取消管理员提权，继续以普通权限运行", "waiting", ttl_s=5.0)
+            except Exception:
+                pass
+        return False
 
     def _set_high_res_timer(self, active: bool) -> None:
         """Enable Windows 1ms multimedia timer granularity ONLY while cursor/ink is actively animating."""
@@ -1220,8 +1347,15 @@ class SkydiveOverlayApp:
                     "failed": "failed",
                 }
                 cap_st = "success" if trace.status == "completed" else ("waiting" if trace.status in ("stopped", "limit", "unverified") else "failed")
-                if trace.final_message:
-                    self._cb_caption(trace.final_message, cap_st)
+                final_cap = trace.final_message
+                if _trace_has_elevated_blocked(trace) and not is_process_elevated():
+                    self.ui_q.put(("show_admin_restart", None, None))
+                    if final_cap and "提权重启" not in final_cap:
+                        final_cap = final_cap + "（可点底部「🛡 提权重启」以管理员身份重新启动）"
+                    elif not final_cap:
+                        final_cap = "目标窗口为管理员权限，可点底部「🛡 提权重启」以管理员身份重新启动"
+                if final_cap:
+                    self._cb_caption(final_cap, cap_st)
                 out = AgentOutcome(
                     st_map.get(trace.status, "unverified"),
                     trace.final_message,
@@ -1233,6 +1367,8 @@ class SkydiveOverlayApp:
                 return
             out = self.agent.run_command(cmd, token, allow_control=self.allow_control, last_point=self.last_point)
             check(token)
+            if out.status == "elevated_blocked" and not is_process_elevated():
+                self.ui_q.put(("show_admin_restart", None, None))
             if tok_is_active := (token is self._active_token):
                 self._record_outcome(raw, out)
             if tok_is_active and out.status == "ambiguous":
@@ -1457,6 +1593,11 @@ def main() -> None:
     enable_dpi_awareness()
     mutex = NamedDesktopMutex()
     ok, reason = mutex.acquire()
+    if not ok and "--wait-mutex" in sys.argv[1:]:
+        deadline_m = time.monotonic() + 5.0
+        while not ok and time.monotonic() < deadline_m:
+            time.sleep(0.2)
+            ok, reason = mutex.acquire()
     if not ok:
         messagebox.showwarning("Live Pilot", "已有一个 Live Pilot 正在运行，请先关闭它。\n" + reason)
         return

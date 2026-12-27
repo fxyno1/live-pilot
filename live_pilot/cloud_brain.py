@@ -596,9 +596,16 @@ class OpenAICompatBrainClient:
             })
         usage = resp.get("usage") or {}
         comp_details = usage.get("completion_tokens_details") or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        cached_tokens = int(
+            usage.get("prompt_cache_hit_tokens")
+            or prompt_details.get("cached_tokens")
+            or 0
+        )
         meta = {
             "wall_ms": wall_ms,
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "cached_tokens": cached_tokens,
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "reasoning_tokens": int(comp_details.get("reasoning_tokens") or 0),
             "reasoning_chars": len(reasoning_text),

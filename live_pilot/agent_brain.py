@@ -46,7 +46,13 @@ from .app_index import AppIndex, get_foreground_focus_info
 from .assistant_local import Cancelled, ModelSocket, StreamGuard, check
 from .desktop_state import DesktopStateTracker, get_window_title_fast
 from .tool_registry import ToolRegistry, ToolResult
-from .visual_targets import frame_hint, resolve_click, target_list
+from .visual_targets import (
+    annotate_click_crosshair_jpeg,
+    encode_jpeg_resized,
+    frame_hint,
+    resolve_click,
+    target_list,
+)
 
 DEFAULT_BRAIN_MODEL = "gemma4:e2b"
 ROLLBACK_VISION_MODEL = "qwen3-vl:4b"
@@ -114,6 +120,16 @@ def _extract_pruned_text_digest(raw_text: str, max_chars: int = 220) -> str:
         if total >= max_chars:
             break
     return " | ".join(parts)[:max_chars]
+
+
+def _count_image_messages(messages: List[Dict[str, Any]]) -> int:
+    count = 0
+    for m in messages:
+        content = m.get("content")
+        if m.get("role") == "user" and isinstance(content, list):
+            if any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+                count += 1
+    return count
 
 
 def prune_history_images(messages: List[Dict[str, Any]], *, max_images: int = 2, max_digests: int = 6) -> List[Dict[str, Any]]:
@@ -427,6 +443,7 @@ class AgentBrain:
         auto_observe_after_action: bool = True,
         attach_initial_frame: bool = True,
         max_history_images: int = 1,
+        cache_compact_trigger_images: int = 4,
         enable_inline_wait: bool = True,
     ) -> None:
         self.registry = registry
@@ -454,6 +471,7 @@ class AgentBrain:
         self.auto_observe_after_action = bool(auto_observe_after_action)
         self.attach_initial_frame = bool(attach_initial_frame)
         self.max_history_images = max(1, int(max_history_images))
+        self.cache_compact_trigger_images = max(1, int(cache_compact_trigger_images))
         self.enable_inline_wait = bool(enable_inline_wait)
 
         self._memory_lock = threading.Lock()
@@ -1015,7 +1033,18 @@ class AgentBrain:
                 decision_obs = self.state_tracker.last_observed
                 decision_frame_id = decision_obs.frame_id if decision_obs is not None else 0
                 decision_state_rev = decision_obs.state_revision if decision_obs is not None else self.state_tracker.state_revision
-                req_messages = prune_history_images(messages, max_images=self.max_history_images)
+                img_msg_count = _count_image_messages(messages)
+                history_compacted = False
+                if self.cache_compact_trigger_images <= self.max_history_images:
+                    if img_msg_count > self.max_history_images:
+                        messages[:] = prune_history_images(messages, max_images=self.max_history_images)
+                        history_compacted = True
+                elif img_msg_count >= self.cache_compact_trigger_images:
+                    # Hysteresis block compaction: keep prefix byte-identical (append-only) across steps
+                    # until `cache_compact_trigger_images` screenshots accumulate, then compact in-place.
+                    messages[:] = prune_history_images(messages, max_images=self.max_history_images)
+                    history_compacted = True
+                req_messages = list(messages)
                 tcs, content, meta = self.llm.chat_with_tools(
                     req_messages,
                     tools_schema,
@@ -1041,6 +1070,8 @@ class AgentBrain:
                     "ttfb_ms": meta.get("ttfb_ms", 0.0),
                     "read_ms": meta.get("read_ms", 0.0),
                     "prompt_tokens": meta.get("prompt_tokens", 0),
+                    "cached_tokens": int(meta.get("cached_tokens") or 0),
+                    "history_compacted": history_compacted,
                     "completion_tokens": meta.get("completion_tokens", 0),
                     "reasoning_tokens": meta.get("reasoning_tokens", 0),
                     "reasoning_chars": meta.get("reasoning_chars", 0),
@@ -1172,6 +1203,7 @@ class AgentBrain:
                 batch_had_input_nack = False
                 batch_aborted_reason = ""
                 batch_click_xy: Optional[Tuple[int, int]] = None
+                batch_last_click_xy: Optional[Tuple[int, int]] = None
                 batch_click_is_intentional_repeat = False
                 batch_switched_context = False
                 batch_pre_click_ocr_sig: Tuple[str, ...] = ()
@@ -1739,8 +1771,10 @@ class AgentBrain:
                                     scroll_history.clear()
                                     scroll_boundary_dir = ""
                                     scroll_boundary_hits = 0
-                                if t_name in ("click_at", "click_and_type") and not batch_click_is_intentional_repeat and "x" in t_args and "y" in t_args:
-                                    batch_click_xy = (int(t_args["x"]), int(t_args["y"]))
+                                if t_name in ("click_at", "click_and_type") and "x" in t_args and "y" in t_args:
+                                    batch_last_click_xy = (int(t_args["x"]), int(t_args["y"]))
+                                    if not batch_click_is_intentional_repeat:
+                                        batch_click_xy = batch_last_click_xy
                                 if t_name in ("activate_window", "launch_application", "switch_window"):
                                     click_fail_clusters.clear()
                                 elif t_name in ("locate_icon", "locate_element"):
@@ -1776,13 +1810,28 @@ class AgentBrain:
                                 jpg, fw, fh, fid, srev = b"", 0, 0, 0, 0
                             if jpg:
                                 b64 = base64.b64encode(jpg).decode("ascii")
-                                pending_vision_msgs = [{
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": f"这是当前屏幕截图（frame_id={fid}, state_revision={srev}, 原分辨率 {fw}x{fh}）。{frame_hint(cached) if cached is not None and cached.vlm_jpeg_bytes else ''}"},
+                                mid_jpg = getattr(cached, "transition_mid_jpeg", b"") if (t_name == "wait_for_change" and cached is not None) else b""
+                                hint_txt = frame_hint(cached) if cached is not None and cached.vlm_jpeg_bytes else ""
+                                if mid_jpg:
+                                    b64_mid = base64.b64encode(mid_jpg).decode("ascii")
+                                    vision_parts = [
+                                        {
+                                            "type": "text",
+                                            "text": (
+                                                f"这是当前屏幕截图（frame_id={fid}, state_revision={srev}, 原分辨率 {fw}x{fh}；"
+                                                f"附 2 张帧：第 1 张为过渡中 640p 关键帧，第 2 张为最新 960p 稳定帧，"
+                                                f"所有 target_ref 与 space=image 仅对应最后一张最新帧）。{hint_txt}"
+                                            ),
+                                        },
+                                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_mid}"}},
                                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                                    ],
-                                }]
+                                    ]
+                                else:
+                                    vision_parts = [
+                                        {"type": "text", "text": f"这是当前屏幕截图（frame_id={fid}, state_revision={srev}, 原分辨率 {fw}x{fh}）。{hint_txt}"},
+                                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                                    ]
+                                pending_vision_msgs = [{"role": "user", "content": vision_parts}]
                         except Exception:
                             pass
 
@@ -1816,6 +1865,8 @@ class AgentBrain:
                         capture_ms_total += (time.perf_counter() - t_cp0) * 1000.0
                         inline_waited_ms = 0.0
                         frame_stable = True
+                        mid_frame = None
+                        mid_grid = None
                         # P0.7 §3: For navigation/submit/launch actions, merge a short bounded settle check
                         # (max 850ms, lightweight 160x100 grid only, ZERO repeated OCR!) right into auto_observe
                         # so the model does NOT waste an entire extra LLM round-trip calling wait_for_change!
@@ -1832,6 +1883,9 @@ class AgentBrain:
                             title_prev = get_window_title_fast(int(fg_post0.get("fg_hwnd") or 0))
                             title_base = before_batch_record.fg_title if before_batch_record is not None else ""
                             init_gdiff = compute_grid_diff(g_base, g_prev)[0] if g_base is not None else 0.0
+                            if init_gdiff >= 0.03 and g_prev is not None:
+                                mid_frame = fr_post
+                                mid_grid = g_prev
                             is_transition = (
                                 batch_last_visual_action in ("type_and_enter", "click_and_type", "launch_application")
                                 or bool(title_base and title_prev and title_prev != title_base)
@@ -1850,6 +1904,9 @@ class AgentBrain:
                                     capture_ms_total += (time.perf_counter() - t_ci) * 1000.0
                                     g_next = _image_to_grid_gray(getattr(fr_next, "image", None))
                                     step_diff, _step_max, step_tiles = compute_grid_diff(g_prev, g_next)
+                                    if mid_frame is None and step_diff >= 0.03 and g_next is not None:
+                                        mid_frame = fr_next
+                                        mid_grid = g_next
                                     fr_post = fr_next
                                     g_prev = g_next
                                     if step_diff < 0.012 and step_tiles <= 3:
@@ -1887,6 +1944,19 @@ class AgentBrain:
                             ocr_on_major_change=(batch_last_visual_action != "type_text"),
                             prepare_vlm_jpeg=bool(getattr(self.llm, "supports_vision", False)),
                         )
+                        mid_jpg = b""
+                        if (
+                            mid_frame is not None
+                            and mid_frame is not fr_post
+                            and mid_grid is not None
+                            and post_rec.grid_gray is not None
+                            and bool(getattr(self.llm, "supports_vision", False))
+                        ):
+                            from .desktop_state import compute_grid_diff as _cgd_mid
+                            if _cgd_mid(mid_grid, post_rec.grid_gray)[0] >= 0.04:
+                                mid_jpg = encode_jpeg_resized(mid_frame, max_edge=640, quality=58)
+                                if mid_jpg:
+                                    post_rec.transition_mid_jpeg = mid_jpg
                         auto_ms = round((time.perf_counter() - t_auto) * 1000.0, 1)
                         self._emit_log("auto_observe", {
                             "step": step_i,
@@ -1894,6 +1964,7 @@ class AgentBrain:
                             "elapsed_ms": auto_ms,
                             "inline_waited_ms": inline_waited_ms,
                             "stable": frame_stable,
+                            "transition_frames": 2 if mid_jpg else 1,
                             **post_info,
                         })
                         last_frame_stable = bool(frame_stable)
@@ -1996,13 +2067,34 @@ class AgentBrain:
                             f"{stable_note}{ocr_block}"
                         )
                         if bool(getattr(self.llm, "supports_vision", False)) and post_rec.vlm_jpeg_bytes:
-                            b64_post = base64.b64encode(post_rec.vlm_jpeg_bytes).decode("ascii")
+                            vlm_post_jpg = post_rec.vlm_jpeg_bytes
+                            crosshair_note = ""
+                            if batch_last_click_xy is not None:
+                                vlm_post_jpg, marker_xy = annotate_click_crosshair_jpeg(
+                                    post_rec.vlm_jpeg_bytes,
+                                    post_rec,
+                                    batch_last_click_xy,
+                                )
+                                if marker_xy is not None:
+                                    crosshair_note = (
+                                        f"（最新帧中红十字为上次点击落点 desktop={batch_last_click_xy} / image={marker_xy}，"
+                                        "若偏离目标请直接修正坐标）"
+                                    )
+                            mid_note = (
+                                "（附 2 张帧：第 1 张为过渡中 640p 关键帧，第 2 张为最新 960p 稳定帧；"
+                                "所有 target_ref 与 space=image 仅对应最后一张最新帧）"
+                                if mid_jpg else ""
+                            )
+                            full_summary = summary_line + crosshair_note + mid_note
+                            b64_post = base64.b64encode(vlm_post_jpg).decode("ascii")
+                            v_parts: List[Dict[str, Any]] = [{"type": "text", "text": full_summary}]
+                            if mid_jpg:
+                                b64_mid = base64.b64encode(mid_jpg).decode("ascii")
+                                v_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_mid}"}})
+                            v_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_post}"}})
                             pending_vision_msgs = [{
                                 "role": "user",
-                                "content": [
-                                    {"type": "text", "text": summary_line},
-                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_post}"}},
-                                ],
+                                "content": v_parts,
                             }]
                         elif batch_had_input_nack:
                             pending_vision_msgs = [{"role": "user", "content": summary_line}]

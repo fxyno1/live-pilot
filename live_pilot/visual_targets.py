@@ -4,9 +4,107 @@ from __future__ import annotations
 import io
 import json
 from collections import Counter
-from typing import Any
+from typing import Any, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageDraw
+
+
+def encode_jpeg_resized(image_or_frame: Any, *, max_edge: int = 640, quality: int = 58) -> bytes:
+    """Encode a PIL Image or frame object to a compact resized RGB JPEG without mutating the source."""
+    img = getattr(image_or_frame, "image", image_or_frame)
+    if img is None:
+        if hasattr(image_or_frame, "get_vlm_jpeg"):
+            try:
+                return bytes(image_or_frame.get_vlm_jpeg(max_edge=max_edge, quality=quality))
+            except TypeError:
+                return bytes(image_or_frame.get_vlm_jpeg(max_edge=max_edge))
+            except Exception:
+                return b""
+        return b""
+    try:
+        rgb = img.convert("RGB") if getattr(img, "mode", "") != "RGB" else img.copy()
+        w, h = rgb.size
+        if w <= 0 or h <= 0:
+            return b""
+        edge = max(w, h)
+        if max_edge > 0 and edge > max_edge:
+            scale = float(max_edge) / float(edge)
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+            rgb = rgb.resize((nw, nh), resample)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=int(quality), optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return b""
+
+
+def annotate_click_crosshair_jpeg(
+    vlm_jpeg_bytes: bytes,
+    record: Any,
+    click_xy: Tuple[int, int],
+    *,
+    quality: int = 84,
+) -> Tuple[bytes, Optional[Tuple[int, int]]]:
+    """Draw a high-contrast hollow red crosshair on an in-memory copy of `vlm_jpeg_bytes`.
+
+    Never mutates `record`, `record.frame`, or the original `vlm_jpeg_bytes`.
+    Returns `(annotated_jpeg_bytes, (thumb_x, thumb_y))`, or `(vlm_jpeg_bytes, None)` if out of bounds.
+    """
+    if not vlm_jpeg_bytes or record is None or not click_xy or len(click_xy) != 2:
+        return vlm_jpeg_bytes, None
+    rw = int(getattr(record, "width", 0) or 0)
+    rh = int(getattr(record, "height", 0) or 0)
+    ox = int(getattr(record, "origin_x", 0) or 0)
+    oy = int(getattr(record, "origin_y", 0) or 0)
+    if rw <= 0 or rh <= 0:
+        return vlm_jpeg_bytes, None
+    try:
+        cx, cy = int(click_xy[0]), int(click_xy[1])
+    except (TypeError, ValueError):
+        return vlm_jpeg_bytes, None
+    if not (ox <= cx < ox + rw and oy <= cy < oy + rh):
+        return vlm_jpeg_bytes, None
+    try:
+        with Image.open(io.BytesIO(vlm_jpeg_bytes)) as src:
+            img = src.convert("RGB")
+        tw, th = img.size
+        if tw <= 0 or th <= 0:
+            return vlm_jpeg_bytes, None
+        tx = max(0, min(tw - 1, int(round((cx - ox) * float(tw) / float(rw)))))
+        ty = max(0, min(th - 1, int(round((cy - oy) * float(th) / float(rh)))))
+
+        draw = ImageDraw.Draw(img)
+        r = 9
+        arm = 15
+        gap = 3
+        halo = (255, 255, 255)
+        red = (239, 68, 68)
+        # White outer halo so the crosshair stays crisp over dark backgrounds while leaving center pixel clear
+        draw.ellipse((tx - r - 1, ty - r - 1, tx + r + 1, ty + r + 1), outline=halo, width=3)
+        for seg in (
+            (tx - arm, ty, tx - gap, ty),
+            (tx + gap, ty, tx + arm, ty),
+            (tx, ty - arm, tx, ty - gap),
+            (tx, ty + gap, tx, ty + arm),
+        ):
+            draw.line(seg, fill=halo, width=4)
+        # Vivid red hollow ring + crosshair ticks (center 5x5 remains unobstructed)
+        draw.ellipse((tx - r, ty - r, tx + r, ty + r), outline=red, width=2)
+        for seg in (
+            (tx - arm, ty, tx - gap, ty),
+            (tx + gap, ty, tx + arm, ty),
+            (tx, ty - arm, tx, ty - gap),
+            (tx, ty + gap, tx, ty + arm),
+        ):
+            draw.line(seg, fill=red, width=2)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=int(quality), optimize=True)
+        return buf.getvalue(), (tx, ty)
+    except Exception:
+        return vlm_jpeg_bytes, None
 
 
 def image_size(record):

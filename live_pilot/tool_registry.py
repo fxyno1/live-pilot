@@ -641,7 +641,11 @@ def build_default_tool_registry(
 
         # Collapse animation bursts into one model turn. No extra OCR on intermediate frames.
         settled = None
+        mid_transition_frame = None
+        mid_transition_grid = None
         if matched_status in ("changed", "title_changed") and not expected_text and not wait_title and not hwnd and not region:
+            mid_transition_frame = last_frame
+            mid_transition_grid = g1
             quiet = 0
             settle_until = min(deadline, time.perf_counter() + 1.65)
             while time.perf_counter() + 0.12 < settle_until:
@@ -678,6 +682,15 @@ def build_default_tool_registry(
             prepare_vlm_jpeg=True,
             source="wait_for_change",
         )
+        if (
+            mid_transition_frame is not None
+            and mid_transition_frame is not last_frame
+            and mid_transition_grid is not None
+            and g1 is not None
+            and compute_grid_diff(mid_transition_grid, g1)[0] >= 0.04
+        ):
+            from .visual_targets import encode_jpeg_resized
+            rec.transition_mid_jpeg = encode_jpeg_resized(mid_transition_frame, max_edge=640, quality=58)
         waited_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
         return ToolResult(
             True,

@@ -313,6 +313,7 @@ class CachedFrameRecord:
     fine_gray: Optional[np.ndarray] = None
     ocr_patches: Optional[List[Tuple[Tuple[int, int, int, int], np.ndarray]]] = None
     vlm_jpeg_bytes: bytes = b""
+    transition_mid_jpeg: bytes = b""
     ocr_elements: Optional[List[Dict[str, Any]]] = None
     ocr_lines: Optional[List[str]] = None
     ocr_source_frame_id: int = 0
