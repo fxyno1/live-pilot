@@ -443,5 +443,203 @@ class HeliumMouseSafetyAndOverlayTests(unittest.TestCase):
         self.assertIn("已完成步骤：", tr.final_message)
 
 
+class HeliumScrollAndMemoryOptimizationTests(unittest.TestCase):
+    def test_prune_history_preserves_coordinate_free_text_digest_and_compacts_old_tools(self):
+        ocr_json = json.dumps([
+            {"ref": "12.1", "t": "伏见稻荷大社", "xy": [500, 100], "bbox": [400, 80, 600, 120]},
+            {"ref": "12.2", "t": "创建于和铜四年", "xy": [500, 200]},
+            {"ref": "12.3", "t": "伏见稻荷大社", "xy": [500, 300]},  # duplicate skipped
+        ], ensure_ascii=False)
+        msgs = [
+            {"role": "user", "content": [
+                {"type": "text", "text": f"[动作后自动回传新画面] frame_id=12\n桌面原点(0,0)，原图2560×1528。文字目标优先用 target_ref 传对应 ref，xy 已是桌面坐标。{ocr_json}"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}},
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "content": json.dumps({
+                "ok": True, "status": "observed", "command_id": "cmd_1",
+                "data": {"elements": [{"text": "X" * 600}]},
+            })},
+        ]
+        # Pad 10 newer messages so tool message falls outside recent 10-message window
+        for i in range(10):
+            msgs.append({"role": "user", "content": f"step {i}"})
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": "最新帧"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}},
+        ]})
+
+        pruned = prune_history_images(msgs, max_images=1, max_digests=6)
+        first_txt = pruned[0]["content"]
+        self.assertIsInstance(first_txt, str)
+        self.assertIn("伏见稻荷大社 | 创建于和铜四年", first_txt)
+        self.assertNotIn("12.1", first_txt)
+        self.assertNotIn("桌面原点", first_txt)
+        self.assertNotIn("bbox", first_txt)
+        # Ancient bulky tool receipt was compacted cleanly
+        tool_obj = json.loads(pruned[1]["content"])
+        self.assertEqual(tool_obj["status"], "observed")
+        self.assertNotIn("data", tool_obj)
+
+    def test_post_action_inherits_unchanged_ocr_and_triggers_on_localized_popup(self):
+        tracker = DesktopStateTracker()
+        self.addCleanup(tracker.close)
+        base_img = Image.new("RGB", (640, 400), "white")
+        base_fr = ScreenFrame(image=base_img, jpeg_bytes=b"base")
+        ocr_mock = Mock(return_value={"ok": True, "width": 640, "height": 400, "lines": [{"text": "按钮A", "bbox": [10, 10, 80, 30]}]})
+        extract_mock = Mock(return_value=[{"text": "按钮A", "xy": [45, 20], "bbox": [10, 10, 80, 30]}])
+        rec0, _ = tracker.observe_and_cache(
+            base_fr, fg_hwnd=100, focus_hwnd=100, fg_title="Chrome",
+            include_ocr=True, ocr_fn=ocr_mock, extract_fn=extract_mock, prepare_vlm_jpeg=False,
+        )
+        self.assertEqual(ocr_mock.call_count, 1)
+
+        # Identical post-action frame inherits OCR refs at 0ms without re-running OCR
+        rec1, info1 = tracker.record_post_action_frame(
+            base_fr, fg_hwnd=100, focus_hwnd=100, fg_title="Chrome",
+            prev_record=rec0, ocr_fn=ocr_mock, extract_fn=extract_mock,
+            ocr_on_major_change=True, prepare_vlm_jpeg=False,
+        )
+        self.assertFalse(info1["ran_ocr"])
+        self.assertTrue(info1["ocr_inherited"])
+        self.assertEqual(ocr_mock.call_count, 1)
+        self.assertEqual(len(rec1.ocr_elements or []), 1)
+        self.assertEqual(target_list(rec1)[0]["ref"], f"{rec1.frame_id}.1")
+
+        # Localized popup (~6% area, >=4 tiles, high contrast) triggers fresh OCR despite global_diff < 0.08!
+        popup_img = base_img.copy()
+        for x in range(160, 340):
+            for y in range(100, 190):
+                popup_img.putpixel((x, y), (10, 10, 10))
+        popup_fr = ScreenFrame(image=popup_img, jpeg_bytes=b"popup")
+        _rec2, info2 = tracker.record_post_action_frame(
+            popup_fr, fg_hwnd=100, focus_hwnd=100, fg_title="Chrome",
+            prev_record=rec1, ocr_fn=ocr_mock, extract_fn=extract_mock,
+            ocr_on_major_change=True, prepare_vlm_jpeg=False,
+        )
+        self.assertTrue(info2["ran_ocr"], info2)
+        self.assertEqual(ocr_mock.call_count, 2)
+
+    def test_scroll_boundary_and_oscillation_guards_and_explicit_multi_scroll(self):
+        def _make_brain(frame_seq):
+            tracker = DesktopStateTracker()
+            self.addCleanup(tracker.close)
+            idx = AppIndex(cache_path=None, scanner=lambda: [], window_enumerator=lambda **kw: [])
+            sa, vm = Mock(), Mock(independent=True)
+            sa.active_target = None
+            vm.scroll_at.return_value = Mock(ok=True, status="posted_unverified", xy=(500, 400), target_hwnd=100, yielded=False, partial=False, error="", extra={})
+            reg = build_default_tool_registry(
+                app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(),
+                recent_actions_getter=lambda: [], visual_mouse=vm, state_tracker=tracker,
+            )
+            it = iter(frame_seq)
+            last = [frame_seq[0]]
+            def _cap():
+                try:
+                    last[0] = next(it)
+                except StopIteration:
+                    pass
+                return last[0]
+            return tracker, idx, reg, _cap
+
+        # 1. Top/bottom boundary: 3 identical-screen up scrolls -> stops with scroll_boundary_no_progress
+        static_fr = ScreenFrame(image=Image.new("RGB", (640, 400), "white"), jpeg_bytes=b"s")
+        tracker1, idx1, reg1, cap1 = _make_brain([static_fr] * 10)
+        tracker1.observe_and_cache(static_fr, fg_hwnd=100, focus_hwnd=100, fg_title="Article", include_ocr=False, ocr_fn=Mock(), extract_fn=Mock(), prepare_vlm_jpeg=False)
+        llm1 = Mock(model="mock", supports_vision=False)
+        llm1.chat_with_tools.return_value = ([{"function": {"name": "scroll_at", "arguments": {"x": 320, "y": 200, "direction": "up", "notches": 12}}}], "", {"wall_ms": 1.0})
+        b1 = AgentBrain(registry=reg1, app_index=idx1, llm_client=llm1, state_tracker=tracker1, capture_fn=cap1, strict_guards=False, auto_observe_after_action=True)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="Article"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="Article"), \
+             patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+            tr1 = b1.run_turn("查看页面内容", threading.Event())
+        self.assertEqual(tr1.termination_reason, "scroll_boundary_no_progress")
+        self.assertEqual(len(tr1.steps), 2)
+
+        # 2. Ping-pong oscillation down(6) -> up(12) -> down(8) -> up(10) even with real visual movement
+        moving_frames = [
+            ScreenFrame(image=Image.new("RGB", (640, 400), ((i * 50) % 255, (i * 80) % 255, 120)), jpeg_bytes=b"m")
+            for i in range(15)
+        ]
+        tracker2, idx2, reg2, cap2 = _make_brain(moving_frames)
+        osc_calls = [
+            ([{"function": {"name": "scroll_at", "arguments": {"x": 320, "y": 200, "direction": "down", "notches": 6}}}], "", {"wall_ms": 1.0}),
+            ([{"function": {"name": "scroll_at", "arguments": {"x": 320, "y": 200, "direction": "up", "notches": 12}}}], "", {"wall_ms": 1.0}),
+            ([{"function": {"name": "scroll_at", "arguments": {"x": 320, "y": 200, "direction": "down", "notches": 8}}}], "", {"wall_ms": 1.0}),
+            ([{"function": {"name": "scroll_at", "arguments": {"x": 320, "y": 200, "direction": "up", "notches": 10}}}], "", {"wall_ms": 1.0}),
+        ]
+        llm2 = Mock(model="mock", supports_vision=False)
+        llm2.chat_with_tools.side_effect = osc_calls
+        b2 = AgentBrain(registry=reg2, app_index=idx2, llm_client=llm2, state_tracker=tracker2, capture_fn=cap2, strict_guards=False, auto_observe_after_action=True)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="Article"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="Article"), \
+             patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+            tr2 = b2.run_turn("你帮我查下", threading.Event())
+        self.assertEqual(tr2.termination_reason, "scroll_oscillation_loop")
+        self.assertEqual(len(tr2.steps), 3)
+
+        # 3. Explicit multi-scroll request ("连续翻10页") is NOT prematurely blocked at 8 scrolls
+        tracker3, idx3, reg3, cap3 = _make_brain(moving_frames[1:])
+        tracker3.observe_and_cache(moving_frames[0], fg_hwnd=100, focus_hwnd=100, fg_title="Article", include_ocr=False, ocr_fn=Mock(), extract_fn=Mock(), prepare_vlm_jpeg=False)
+        explicit_calls = [
+            ([{"function": {"name": "scroll_at", "arguments": {"x": 320, "y": 200, "direction": "down", "notches": 6}}}], "", {"wall_ms": 1.0})
+            for _ in range(9)
+        ] + [([], "已连续翻完页面。", {"wall_ms": 1.0})]
+        llm3 = Mock(model="mock", supports_vision=False)
+        llm3.chat_with_tools.side_effect = explicit_calls
+        b3 = AgentBrain(registry=reg3, app_index=idx3, llm_client=llm3, state_tracker=tracker3, capture_fn=cap3, strict_guards=False, auto_observe_after_action=True)
+        with patch("live_pilot.tool_registry.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.agent_brain.get_foreground_focus_info", return_value={"fg_hwnd": 100, "fg_pid": 1, "focus_hwnd": 100}), \
+             patch("live_pilot.desktop_state.get_window_title_fast", return_value="Article"), \
+             patch("live_pilot.agent_brain.get_window_title_fast", return_value="Article"), \
+             patch("live_pilot.desktop_state.get_window_rect_and_dpi", return_value=(None, 0)):
+            tr3 = b3.run_turn("帮我连续翻10页", threading.Event())
+        self.assertEqual(tr3.status, "completed")
+        self.assertEqual(len(tr3.steps), 9)
+
+    def test_activate_window_no_fuzzy_launch_for_running_browser_and_excluded_fg_safe(self):
+        # Running Chrome matched weakly by "Google 地球" must NOT recommend launch_application("Google Chrome")
+        fake_apps = [
+            InstalledAppEntry(name="Google Chrome", app_id="chrome", source="start_apps", exe_name="chrome.exe", exe_path="", launch_target="shell:AppsFolder\\Chrome"),
+        ]
+        running_win = Mock(hwnd=1509812, pid=999, exe_name="chrome.exe", title="历史|伏见稻荷大社 - Google Chrome", display_app_name="Google Chrome", is_minimized=False)
+        idx = AppIndex(cache_path=None, scanner=lambda: fake_apps, window_enumerator=lambda **kw: [running_win])
+        reg = build_default_tool_registry(app_index=idx, screen_agent=Mock(), uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
+        res = reg.execute("activate_window", {"query": "Google 地球"}, threading.Event())
+        self.assertFalse(res.ok)
+        self.assertNotIn("launch_application", res.error)
+
+        # Excluded Live Pilot foreground hwnd must NOT falsely trigger title_changed against real target window
+        tracker = DesktopStateTracker()
+        self.addCleanup(tracker.close)
+        fr = ScreenFrame(image=Image.new("RGB", (640, 400), "white"), jpeg_bytes=b"x")
+        tracker.observe_and_cache(fr, fg_hwnd=1509812, focus_hwnd=1509812, fg_title="Chrome", include_ocr=False, ocr_fn=Mock(), extract_fn=Mock(), prepare_vlm_jpeg=False)
+        nack = tracker.check_coordinate_freshness(
+            current_fg_hwnd=3802882, current_fg_title="Live Pilot", exclude_hwnds=(3802882,), target_x=100, target_y=100,
+        )
+        self.assertIsNone(nack)
+
+    def test_high_res_timer_toggles_cleanly(self):
+        app = object.__new__(SkydiveOverlayApp)
+        app._hi_res_timer_on = False
+        fake_winmm = Mock()
+        fake_winmm.timeBeginPeriod.return_value = 0
+        fake_winmm.timeEndPeriod.return_value = 0
+        with patch("live_pilot.skydive_overlay_app.sys.platform", "win32"), \
+             patch("live_pilot.skydive_overlay_app.ctypes.windll", create=True) as windll:
+            windll.winmm = fake_winmm
+            app._set_high_res_timer(True)
+            app._set_high_res_timer(True)  # idempotent
+            self.assertTrue(app._hi_res_timer_on)
+            fake_winmm.timeBeginPeriod.assert_called_once_with(1)
+            app._set_high_res_timer(False)
+            app._set_high_res_timer(False)  # idempotent
+            self.assertFalse(app._hi_res_timer_on)
+            fake_winmm.timeEndPeriod.assert_called_once_with(1)
+
+
 if __name__ == "__main__":
     unittest.main()

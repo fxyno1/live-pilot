@@ -1030,9 +1030,28 @@ class SkydiveOverlayApp:
         animating = self._cursor_animating(now) or any(
             not a.get("final_rendered") for a in self._annotations
         )
+        self._set_high_res_timer(animating)
         elapsed_ms = (time.monotonic() - now) * 1000
         delay = max(1, round(1000 / 60 - elapsed_ms)) if animating else 40
         self.root.after(delay, self._ui_tick)
+
+    def _set_high_res_timer(self, active: bool) -> None:
+        """Enable Windows 1ms multimedia timer granularity ONLY while cursor/ink is actively animating."""
+        if sys.platform != "win32":
+            return
+        cur = bool(getattr(self, "_hi_res_timer_on", False))
+        if active == cur:
+            return
+        try:
+            winmm = ctypes.windll.winmm
+            if active:
+                if winmm.timeBeginPeriod(1) == 0:
+                    self._hi_res_timer_on = True
+            else:
+                winmm.timeEndPeriod(1)
+                self._hi_res_timer_on = False
+        except Exception:
+            self._hi_res_timer_on = False
 
     def _confirm_action(self, token: Any, description: str) -> bool:
         if token.is_set() or self.gate.frozen or self.closing:
@@ -1391,6 +1410,7 @@ class SkydiveOverlayApp:
         if self.closing:
             return
         self.closing = True
+        self._set_high_res_timer(False)
         self._flush_cursor_perf()
         self.session_logger.log("session_end", {"written_events": self.session_logger.written_count})
         self.gate.change(freeze=True)

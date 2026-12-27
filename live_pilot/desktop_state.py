@@ -663,16 +663,17 @@ class DesktopStateTracker:
             base = prev_record if prev_record is not None else self._last_observed
             self._ocr_source = None
 
-        global_diff, max_tile_diff, changed_tiles = compute_grid_diff(
-            base.grid_gray if base is not None else None,
-            grid,
-        )
+        if base is None:
+            global_diff, max_tile_diff, changed_tiles = (0.0, 0.0, 0)
+        else:
+            global_diff, max_tile_diff, changed_tiles = compute_grid_diff(base.grid_gray, grid)
         hwnd_changed = bool(base is not None and base.fg_hwnd != int(fg_hwnd))
         title_changed = bool(base is not None and base.fg_title != str(fg_title))
         focus_changed = bool(base is not None and base.focus_hwnd != int(focus_hwnd))
         context_changed = hwnd_changed or title_changed or focus_changed
         screen_changed = (base is not None and ((global_diff >= self.global_diff_limit) or (max_tile_diff >= self.tile_diff_limit))) or context_changed
         major_change = context_changed or (base is not None and ((global_diff >= 0.08) or (changed_tiles >= 10)))
+        popup_change = bool(base is not None and max_tile_diff >= 0.35 and changed_tiles >= 4)
 
         vlm_fut = self._pool.submit(self._encode_vlm, frame) if prepare_vlm_jpeg else None
         elements: List[Dict[str, Any]] = []
@@ -680,7 +681,9 @@ class DesktopStateTracker:
         ocr_ms = 0.0
         ran_ocr = False
         ocr_ok = False
-        if ocr_on_major_change and (major_change or source == "input_nack") and ocr_fn is not None and extract_fn is not None:
+        ocr_inherited = False
+        ocr_source_fid = 0
+        if ocr_on_major_change and (major_change or popup_change or source == "input_nack") and ocr_fn is not None and extract_fn is not None:
             t_ocr = time.perf_counter()
             ran_ocr = True
             try:
@@ -697,8 +700,29 @@ class DesktopStateTracker:
                     )
                     lines_txt = [e["text"] for e in elements[:30]]
                     ocr_ok = True
+                    ocr_source_fid = fid
             except Exception:
                 ocr_ok = False
+        elif (
+            not ran_ocr
+            and base is not None
+            and not context_changed
+            and base.ocr_elements
+            and global_diff < 0.015
+            and max_tile_diff < 0.12
+            and (fw, fh, ox, oy) == (base.width, base.height, base.origin_x, base.origin_y)
+        ):
+            # Inherit verified unchanged OCR targets at 0ms cost so minor-change frames
+            # do not emit empty target lists that cause the model to guess stale refs.
+            patches_ok = (
+                (base.ocr_patches is not None and not _bbox_patches_changed(img, base.ocr_patches))
+                or (base.ocr_patches is None and global_diff < 0.005)
+            )
+            if patches_ok:
+                elements = list(base.ocr_elements)
+                lines_txt = list(base.ocr_lines or [])
+                ocr_inherited = True
+                ocr_source_fid = base.ocr_source_frame_id or base.frame_id
         vlm_jpeg, vlm_ms = vlm_fut.result() if vlm_fut is not None else (b"", 0.0)
         vlm_size: Optional[Tuple[int, int]] = None
         if vlm_jpeg:
@@ -711,7 +735,12 @@ class DesktopStateTracker:
                 vlm_size = None
         fg_rect, fg_dpi = get_window_rect_and_dpi(int(fg_hwnd))
         cap_screen_rect = get_virtual_screen_rect()
-        patches = _extract_bbox_patches(img, elements, origin_x=ox, origin_y=oy) if ocr_ok else None
+        patches = (
+            _extract_bbox_patches(img, elements, origin_x=ox, origin_y=oy)
+            if ocr_ok
+            else (base.ocr_patches if ocr_inherited and base is not None else None)
+        )
+        has_ocr_data = ocr_ok or ocr_inherited
 
         rec = CachedFrameRecord(
             frame_id=fid,
@@ -733,9 +762,9 @@ class DesktopStateTracker:
             fine_gray=fine_grid,
             ocr_patches=patches,
             vlm_jpeg_bytes=vlm_jpeg,
-            ocr_elements=elements if ocr_ok else None,
-            ocr_lines=lines_txt if ocr_ok else None,
-            ocr_source_frame_id=fid if ocr_ok else 0,
+            ocr_elements=elements if has_ocr_data else None,
+            ocr_lines=lines_txt if has_ocr_data else None,
+            ocr_source_frame_id=ocr_source_fid,
             source=source,
         )
         with self._lock:
@@ -758,7 +787,8 @@ class DesktopStateTracker:
             "major_change": major_change,
             "ran_ocr": ran_ocr,
             "ocr_ok": ocr_ok,
-            "ocr_source_frame_id": fid if ocr_ok else 0,
+            "ocr_inherited": ocr_inherited,
+            "ocr_source_frame_id": ocr_source_fid,
             "ocr_ms": ocr_ms,
             "ocr_elements_count": len(elements),
             "global_diff": global_diff,
@@ -882,7 +912,13 @@ class DesktopStateTracker:
                 }
 
         # Same foreground HWND but title changed (e.g., browser tab/page navigated before click)
-        if current_fg_title is not None and (obs.fg_title or current_fg_title) and str(current_fg_title) != obs.fg_title:
+        if (
+            obs_fg not in excl
+            and now_fg not in excl
+            and current_fg_title is not None
+            and (obs.fg_title or current_fg_title)
+            and str(current_fg_title) != obs.fg_title
+        ):
             ht_fn = hit_test_class_fn if hit_test_class_fn is not None else self._hit_test_class_fn
             if target_x is not None and target_y is not None and is_taskbar_point(target_x, target_y, hit_test_fn=ht_fn):
                 return None

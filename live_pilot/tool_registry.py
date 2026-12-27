@@ -841,9 +841,9 @@ def build_default_tool_registry(
             hint = ""
             if installed_hits:
                 data_nf["installed_candidates"] = [c.to_compact_dict() for c in installed_hits]
-                top_tgt = installed_hits[0].launch_target
-                if top_tgt:
-                    hint = f"该应用当前未打开，请先调用 launch_application(launch_target={top_tgt!r}, name={installed_hits[0].name!r}) 启动它。"
+                top = installed_hits[0]
+                if top.launch_target and not top.running and float(getattr(top, "match_score", 0.0) or 0.0) >= 0.85:
+                    hint = f"该应用当前未打开，请先调用 launch_application(launch_target={top.launch_target!r}, name={top.name!r}) 启动它。"
             return ToolResult(False, "not_found", data=data_nf, error=(hint or err))
         on_status("正在切换窗口")
         ms_idle = get_ms_since_last_user_input()
@@ -995,27 +995,32 @@ def build_default_tool_registry(
         fg_info = get_foreground_focus_info()
         fg_now = int(fg_info.get("fg_hwnd") or 0)
         focus_now = int(fg_info.get("focus_hwnd") or 0)
-        real_title = get_window_title_fast(fg_now)
+        excl_hwnds = tuple(exclude_hwnds_getter())
+        excl_set = {int(h) for h in excl_hwnds if h}
         obs = getattr(state_tracker, "last_observed", None)
+        inspect_hwnd = fg_now
+        if fg_now in excl_set and obs is not None and int(obs.fg_hwnd or 0) not in excl_set and int(obs.fg_hwnd or 0) > 0:
+            inspect_hwnd = int(obs.fg_hwnd)
+        real_title = get_window_title_fast(inspect_hwnd)
         is_live_win = False
-        if fg_now and os.name == "nt":
+        if inspect_hwnd and os.name == "nt":
             try:
                 import ctypes as _ct
-                is_live_win = bool(_ct.windll.user32.IsWindow(fg_now))
+                is_live_win = bool(_ct.windll.user32.IsWindow(inspect_hwnd))
             except Exception:
                 is_live_win = False
         cur_title = real_title if real_title else ("" if is_live_win else None)
-        cur_rect, cur_dpi = get_window_rect_and_dpi(fg_now)
+        cur_rect, cur_dpi = get_window_rect_and_dpi(inspect_hwnd)
         cur_screen_rect = get_virtual_screen_rect() if (obs is not None and getattr(obs, "screen_rect_at_capture", None) is not None and getattr(obs.frame, "window_hwnd", 0) == 0) else None
         nack = state_tracker.check_coordinate_freshness(
-            current_fg_hwnd=fg_now,
+            current_fg_hwnd=inspect_hwnd,
             current_focus_hwnd=focus_now,
             current_fg_title=cur_title,
             current_fg_rect=cur_rect,
             current_fg_dpi=cur_dpi,
             target_x=target_x,
             target_y=target_y,
-            exclude_hwnds=exclude_hwnds_getter(),
+            exclude_hwnds=excl_hwnds,
             expected_frame_id=args.get("expected_frame_id"),
             expected_state_revision=args.get("expected_state_revision"),
             current_screen_rect=cur_screen_rect,
@@ -1083,7 +1088,7 @@ def build_default_tool_registry(
         partial = (getattr(vres, "partial", False) is True) or (
             isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
         )
-        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "xy": list(vres.xy), "direction": direction, "notches": notches, "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
+        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "xy": list(vres.xy), "hwnd": vres.target_hwnd, "direction": direction, "notches": notches, "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
 
     def _run_screen_click(kind: str, args: Dict[str, Any], token: Any) -> ToolResult:
         target = str(args["target"])
@@ -1179,7 +1184,7 @@ def build_default_tool_registry(
     reg.register(ToolSpec("right_click", "Locate a visible target on screen and right-click it.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True, progress_label="正在右键"))
     reg.register(ToolSpec("open_context_menu", "Open a context menu by right-clicking a target.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True))
     reg.register(ToolSpec("scroll", "Scroll the active or targeted window up or down.", {"type": "object", "required": ["direction"], "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll, side_effect=True, progress_label="正在滚动"))
-    reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
+    reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Wheel notches (1-12)."}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
     reg.register(ToolSpec("drag", "Smoothly drag from [x0, y0] to [x1, y1] (yields & releases button immediately if user moves mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_drag, side_effect=True, progress_label="正在拖拽"))
     def _h_draw_annotation(args: Dict[str, Any], token: Any) -> ToolResult:
         from .drawing_annotations import DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_TTL_S, build_annotation_spec
