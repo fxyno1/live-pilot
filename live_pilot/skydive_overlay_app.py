@@ -192,8 +192,19 @@ class SkydiveOverlayApp:
         asr_backend: str = "auto",
         brain_model: str = DEFAULT_BRAIN_MODEL,
         visual_mouse: Optional[bool] = None,
+        instance_mode: str = "desktop",
+        log_dir: Optional[Path] = None,
+        instance_guard: Optional[Any] = None,
     ) -> None:
         self.root = root
+        self.instance_mode = str(instance_mode or "desktop")
+        self.instance_guard = instance_guard
+        if self.instance_mode == "isolated_test":
+            install_hooks = False
+            start_esc_listener = False
+            if log_dir is None:
+                import tempfile
+                log_dir = Path(tempfile.gettempdir()) / "live_pilot_isolated_test_logs"
         self.screen_w, self.screen_h = get_primary_screen_size()
         self.dpi_scale = max(1.0, min(2.5, self.root.winfo_fpixels("1i") / 96.0))
         self.ui_q: queue.SimpleQueue[Tuple[str, Any, Any]] = queue.SimpleQueue()
@@ -205,9 +216,16 @@ class SkydiveOverlayApp:
         self.grounder = grounder if grounder is not None else LocalFastGrounder()
         self.uia = uia if uia is not None else ExplorerUiaWorker()
         self.app_index = AppIndex()
-        self.asr_backend = asr_backend
-        self.session_logger = SessionLogger()
         self.settings: BrainSettings = load_settings()
+        if asr_backend == "auto" and getattr(self.settings, "asr_backend", ""):
+            self.asr_backend = str(self.settings.asr_backend)
+        else:
+            self.asr_backend = asr_backend
+        self.session_logger = SessionLogger(log_dir=log_dir, instance_mode=self.instance_mode)
+        if self.instance_guard is not None and hasattr(self.instance_guard, "update_state"):
+            self.instance_guard.update_state(session_id=self.session_logger.session_id)
+        from .conversation_state import ConversationStateManager
+        self.conversation_state = ConversationStateManager()
         if brain_model != DEFAULT_BRAIN_MODEL:
             self.settings.provider = "ollama"
             self.settings.ollama_model = brain_model
@@ -353,6 +371,8 @@ class SkydiveOverlayApp:
                 event_logger=self.session_logger,
                 state_tracker=self.state_tracker,
                 auto_observe_after_action=self.settings.auto_observe_after_action,
+                conversation_state=self.conversation_state,
+                gate=self.gate,
             )
             self.session_logger.log("session_start", {
                 "settings": self.settings.redacted_summary(),
@@ -399,12 +419,21 @@ class SkydiveOverlayApp:
                 hwnds.append(int(ph))
         return list(dict.fromkeys(hwnds))
 
-    def _get_expected_pointer_target(self) -> Tuple[int, int]:
-        """Return `(expected_hwnd, expected_pid)` bound to the current decision frame (excluding Pilot)."""
+    def _get_expected_pointer_target(self, x: Optional[int] = None, y: Optional[int] = None) -> Tuple[int, int]:
+        """Return `(expected_hwnd, expected_pid)` bound to `(x, y)` in the current decision frame (excluding Pilot).
+
+        Uses capture-time Z-order window ownership at `(x, y)` so clicking a visible non-foreground window
+        (e.g. freshly opened browser when Desktop Shell holds focus, or split-screen collaboration) succeeds
+        while still strictly blocking third-party popups that appeared AFTER frame capture!
+        """
         excl = set(self._get_self_hwnds())
         tracker = getattr(self, "state_tracker", None)
         obs = getattr(tracker, "last_observed", None) if tracker is not None else None
         if obs is not None:
+            if x is not None and y is not None and hasattr(obs, "expected_window_at"):
+                eh, ep = obs.expected_window_at(int(x), int(y), exclude_hwnds=excl, exclude_pid=os.getpid())
+                if eh > 0:
+                    return (eh, ep)
             oh = int(getattr(obs, "fg_hwnd", 0) or 0)
             op = int(getattr(obs, "fg_pid", 0) or 0)
             if oh > 0 and oh not in excl:
@@ -1059,8 +1088,8 @@ class SkydiveOverlayApp:
                 kind, tok, payload = self.ui_q.get_nowait()
             except queue.Empty:
                 break
-            # Drop stale UI events emitted by cancelled / superseded tasks!
-            if tok is not None and (tok.is_set() or tok is not self._active_token):
+            # Drop stale UI events emitted by cancelled / superseded tasks (atomic via Gate.lock)!
+            if tok is not None and not self._gate_is_current(tok):
                 if kind == "done":
                     ev = self._task_done_events.pop(id(tok), None)
                     if ev is not None:
@@ -1299,6 +1328,22 @@ class SkydiveOverlayApp:
         # Always allow foreground keyboard input for user-commanded tasks (password fields & double-Esc stop remain enforced).
         return bool(self.allow_control and not token.is_set() and not self.gate.frozen and not self.closing)
 
+    def _gate_change(self, *, freeze: bool = False, clear_active: bool = False) -> Any:
+        lock = getattr(self.gate, "lock", None)
+        if lock is not None and hasattr(lock, "__enter__"):
+            with lock:
+                tok = self.gate.change(freeze=freeze) if freeze else self.gate.change()
+                self._active_token = None if clear_active else tok
+                return tok
+        tok = self.gate.change(freeze=freeze) if freeze else self.gate.change()
+        self._active_token = None if clear_active else tok
+        return tok
+
+    def _gate_is_current(self, token: Any) -> bool:
+        if isinstance(self.gate, Gate):
+            return self.gate.is_current(token)
+        return token is not None and (not token.is_set()) and (token is self._active_token)
+
     def submit(
         self,
         text_override: Optional[str] = None,
@@ -1322,21 +1367,34 @@ class SkydiveOverlayApp:
         else:
             req, _edit = instruction(raw)
         if not req or (self.brain is not None and re.fullmatch(r"(?:请|先|快|帮我|好了)*[，,\s]*(?:停|暂停|停止|取消|急停|算了|打住|到此为止)[，,。！!]*", raw)):
-            self.gate.change()
-            self._active_token = None
+            bc = getattr(self, "brain_client", None)
+            if bc is not None and hasattr(bc, "cancel_inflight"):
+                bc.cancel_inflight()
+            self._gate_change(clear_active=True)
+            cs = getattr(self, "conversation_state", None)
+            if cs is not None:
+                cs.on_double_esc_emergency_stop()
             self.pending_matches = []
             self.pending_window_choices = []
             self.pending_followups = ()
             self._show_caption("已停止当前任务", "waiting")
             self._set_working(False, "idle")
+            ig = getattr(self, "instance_guard", None)
+            if ig is not None and hasattr(ig, "update_state"):
+                ig.update_state(active_turn=False)
             return None
-        token = self.gate.change()
-        self._active_token = token
+        bc = getattr(self, "brain_client", None)
+        if bc is not None and hasattr(bc, "cancel_inflight"):
+            bc.cancel_inflight()
+        token = self._gate_change()
         # Clear any previous hand-drawn circle/highlight annotations as soon as Pilot starts the next command!
         self.ui_q.put(("clear_annotations", None, None))
         done_ev = threading.Event()
         self._task_done_events[id(token)] = done_ev
         self._set_working(True, "thinking")
+        ig = getattr(self, "instance_guard", None)
+        if ig is not None and hasattr(ig, "update_state"):
+            ig.update_state(active_turn=True)
         threading.Thread(target=self._run_worker, args=(token, req, asr_meta), daemon=True).start()
         return done_ev
 
@@ -1432,13 +1490,14 @@ class SkydiveOverlayApp:
                     termination_reason=trace.termination_reason,
                     elapsed_ms=trace.elapsed_ms,
                 )
-                self._record_outcome(raw, out)
+                if self._gate_is_current(token):
+                    self._record_outcome(raw, out)
                 return
             out = self.agent.run_command(cmd, token, allow_control=self.allow_control, last_point=self.last_point)
             check(token)
             if out.status == "elevated_blocked" and not is_process_elevated():
                 self.ui_q.put(("show_admin_restart", None, None))
-            if tok_is_active := (token is self._active_token):
+            if tok_is_active := self._gate_is_current(token):
                 self._record_outcome(raw, out)
             if tok_is_active and out.status == "ambiguous":
                 self.pending_followups = out.remaining_steps
@@ -1463,6 +1522,8 @@ class SkydiveOverlayApp:
                 self.session_logger.log("error", {"utterance": raw, "error": f"{type(err).__name__}: {err}"})
                 self._cb_caption(f"已停：{err}", "failed")
         finally:
+            if self.instance_guard is not None and hasattr(self.instance_guard, "update_state"):
+                self.instance_guard.update_state(active_turn=False)
             self.ui_q.put(("done", token, None))
             self._tls.token = None
 
@@ -1481,13 +1542,32 @@ class SkydiveOverlayApp:
         self._show_caption("正在打开麦克风… 开口即可指挥整块屏幕", "thinking")
         threading.Thread(target=self._listen_loop, args=(stop,), daemon=True).start()
 
+    def _collect_dynamic_hotwords(self) -> List[str]:
+        """Dynamically gather bounded context hotwords (apps + recent dialogue entities + passive screen OCR tokens)."""
+        words: List[str] = []
+        try:
+            words.extend(self.conversation_state.recent_entities_for_hotwords(limit=12))
+        except Exception:
+            pass
+        try:
+            obs = getattr(getattr(self, "state_tracker", None), "last_observed", None)
+            ocr_lines = getattr(obs, "ocr_lines", None) or []
+            screen_toks = [str(t).strip() for t in ocr_lines[:16] if 2 <= len(str(t).strip()) <= 20]
+        except Exception:
+            screen_toks = []
+        try:
+            words.extend(self.app_index.dynamic_hotwords(screen_words=screen_toks, exclude_hwnds=self._get_self_hwnds(), limit=32))
+        except Exception:
+            pass
+        return words[:36]
+
     def _speech(self):
         with self.voice_lock:
             if self.voice is None:
                 try:
                     self.voice = LocalASREngine(
                         backend=self.asr_backend,
-                        hotwords_provider=lambda: self.app_index.dynamic_hotwords(exclude_hwnds=self._get_self_hwnds()),
+                        hotwords_provider=self._collect_dynamic_hotwords,
                     )
                     self.voice.warmup()
                 except Exception:
@@ -1495,52 +1575,139 @@ class SkydiveOverlayApp:
             return self.voice
 
     def _listen_loop(self, stop: threading.Event) -> None:
+        from .conversation_state import is_explicit_cancel
+        if self.instance_guard is not None and hasattr(self.instance_guard, "update_state"):
+            self.instance_guard.update_state(voice_active=True)
+
         def on_start():
             if stop.is_set() or self.gate.frozen:
                 return None
-            tok = self.gate.change()
-            self._active_token = tok
+            # Decoupled voice onset: SOFT-PAUSE upcoming side-effect dispatches WITHOUT wiping task context!
+            seg_id = self.conversation_state.on_speech_start()
+            self.gate.pause_dispatch()
             if self.brain is not None:
                 threading.Thread(target=self.brain.snapshot_environment_on_speech_start, daemon=True).start()
-            self.ui_q.put(("caption", tok, ("听到了", "thinking")))
-            return tok
+            self.ui_q.put(("caption", None, ("正在听…", "thinking")))
+            return seg_id
 
-        def on_finish(pcm: bytes, tok: Any):
+        def on_partial(pcm: bytes, seg_id: Any):
+            def _decode_part():
+                if stop.is_set() or self.gate.frozen:
+                    return
+                sp = self._speech()
+                if not hasattr(sp, "decode_partial"):
+                    return
+                pres = sp.decode_partial(pcm)
+                ptxt = pres.text.strip()
+                if not ptxt:
+                    return
+                self.conversation_state.on_partial_transcript(
+                    ptxt, segment_id=str(seg_id or ""), backend=pres.backend, elapsed_ms=pres.elapsed_ms
+                )
+                self.session_logger.log("asr_partial", {
+                    "segment_id": str(seg_id or ""),
+                    "text": ptxt[:120],
+                    "backend": pres.backend,
+                    "elapsed_ms": pres.elapsed_ms,
+                })
+                # Zero-latency hard cancel ONLY when partial explicitly says stop/cancel!
+                if is_explicit_cancel(ptxt):
+                    bc = getattr(self, "brain_client", None)
+                    if bc is not None and hasattr(bc, "cancel_inflight"):
+                        bc.cancel_inflight()
+                    self._gate_change(clear_active=True)
+                    self.ui_q.put(("caption", None, ("收到停止指令", "waiting")))
+                    return
+                self.ui_q.put(("caption", None, (f"听写中：{ptxt[:52]}", "thinking")))
+            threading.Thread(target=_decode_part, daemon=True).start()
+
+        def on_finish(pcm: bytes, seg_id: Any):
             def _decode():
                 try:
-                    check(tok)
+                    if stop.is_set() or self.gate.frozen:
+                        self.gate.resume_dispatch()
+                        return
                     sp = self._speech()
                     if hasattr(sp, "decode_detailed"):
                         res = sp.decode_detailed(pcm)
                         text = res.text
-                        meta = {"backend": res.backend, "elapsed_ms": res.elapsed_ms, "language": res.language, "raw_transcript": text}
+                        meta = {
+                            "segment_id": str(seg_id or ""),
+                            "backend": res.backend,
+                            "elapsed_ms": res.elapsed_ms,
+                            "language": res.language,
+                            "hotwords_count": getattr(res, "hotwords_count", 0),
+                            "avg_logprob": getattr(res, "avg_logprob", None),
+                            "raw_transcript": text,
+                        }
                     else:
                         t0_s = time.perf_counter()
                         text = sp.decode(pcm)
-                        meta = {"backend": "sensevoice_legacy", "elapsed_ms": round((time.perf_counter() - t0_s) * 1000.0, 1), "raw_transcript": text}
-                    check(tok)
-                    if text:
-                        self.ui_q.put(("caption", tok, (f"听到：{text[:60]}", "thinking")))
-                        self.root.after(0, lambda t=text, tk_ref=tok, m=meta: self.submit(t, asr_meta=m) if not tk_ref.is_set() else None)
-                    else:
-                        self.ui_q.put(("caption", tok, ("未听清语音，已暂停上一任务", "waiting")))
+                        meta = {
+                            "segment_id": str(seg_id or ""),
+                            "backend": "sensevoice_legacy",
+                            "elapsed_ms": round((time.perf_counter() - t0_s) * 1000.0, 1),
+                            "raw_transcript": text,
+                        }
+                    decision = self.conversation_state.ingest_final_transcript(
+                        text,
+                        segment_id=str(seg_id or ""),
+                        backend=str(meta.get("backend") or ""),
+                        elapsed_ms=float(meta.get("elapsed_ms") or 0.0),
+                        language=str(meta.get("language") or ""),
+                    )
+                    self.session_logger.log("asr_final", {
+                        **meta,
+                        "decision": decision.action,
+                        "decision_reason": decision.reason,
+                        "task_id": decision.task_id,
+                        "task_revision": decision.task_revision,
+                        "merged_count": len(decision.merged_fragments),
+                    })
+                    if decision.action == "ignore_noise_or_backchannel":
+                        self.gate.resume_dispatch()
+                        if not self.working:
+                            self.ui_q.put(("caption", None, ("正在听…", "idle")))
+                        return
+                    if decision.action == "explicit_cancel":
+                        self.root.after(0, lambda t=decision.effective_utterance, m=meta: self.submit(t, asr_meta=m))
+                        return
+                    eff_text = decision.effective_utterance or text
+                    meta["task_id"] = decision.task_id
+                    meta["task_revision"] = decision.task_revision
+                    meta["interruption_action"] = decision.action
+                    meta["merged_fragments"] = list(decision.merged_fragments)
+                    self.ui_q.put(("caption", None, (f"听到：{text[:60]}", "thinking")))
+                    self.root.after(0, lambda t=eff_text, m=meta: self.submit(t, asr_meta=m))
                 except Cancelled:
-                    pass
+                    self.gate.resume_dispatch()
                 except Exception as err:
-                    if not tok.is_set():
-                        self.ui_q.put(("caption", tok, (f"识别失败：{err}", "failed")))
+                    self.gate.resume_dispatch()
+                    self.ui_q.put(("caption", None, (f"识别失败：{err}", "failed")))
             threading.Thread(target=_decode, daemon=True).start()
 
         try:
-            self._speech().listen(
-                stop, on_start, on_finish,
-                lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
-                lambda: "轻声",
-            )
+            sp_eng = self._speech()
+            try:
+                sp_eng.listen(
+                    stop, on_start, on_finish,
+                    lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
+                    lambda: "轻声",
+                    on_partial=on_partial,
+                )
+            except TypeError:
+                sp_eng.listen(
+                    stop, on_start, on_finish,
+                    lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
+                    lambda: "轻声",
+                )
         except Exception as err:
             if not stop.is_set():
                 self.ui_q.put(("caption", None, (f"麦克风已停：{err}", "failed")))
         finally:
+            self.gate.resume_dispatch()
+            if self.instance_guard is not None and hasattr(self.instance_guard, "update_state"):
+                self.instance_guard.update_state(voice_active=False)
             def _reset():
                 if self.mic_stop is stop:
                     self.mic_stop = None
@@ -1549,8 +1716,16 @@ class SkydiveOverlayApp:
 
     def freeze(self, _reason: str = "") -> None:
         self.session_logger.log("emergency_stop", {"reason": _reason or "manual"})
-        self.gate.change(freeze=True)
-        self._active_token = None
+        bc = getattr(self, "brain_client", None)
+        if bc is not None and hasattr(bc, "cancel_inflight"):
+            bc.cancel_inflight()
+        self._gate_change(freeze=True, clear_active=True)
+        cs = getattr(self, "conversation_state", None)
+        if cs is not None:
+            cs.on_double_esc_emergency_stop()
+        ig = getattr(self, "instance_guard", None)
+        if ig is not None and hasattr(ig, "update_state"):
+            ig.update_state(voice_active=False, active_turn=False)
         self.submitter.release_pilot_held_inputs()
         vm = getattr(self, "visual_mouse_driver", None)
         if vm is not None and hasattr(vm, "release_held"):
@@ -1659,21 +1834,22 @@ class SkydiveOverlayApp:
 
 
 def main() -> None:
+    from .instance_guard import DesktopInstanceGuard
     enable_dpi_awareness()
-    mutex = NamedDesktopMutex()
-    ok, reason = mutex.acquire()
+    guard = DesktopInstanceGuard(instance_mode="desktop")
+    ok, reason = guard.acquire()
     if not ok and "--wait-mutex" in sys.argv[1:]:
         deadline_m = time.monotonic() + 5.0
         while not ok and time.monotonic() < deadline_m:
             time.sleep(0.2)
-            ok, reason = mutex.acquire()
+            ok, reason = guard.acquire()
     if not ok:
         messagebox.showwarning("Live Pilot", "已有一个 Live Pilot 正在运行，请先关闭它。\n" + reason)
         return
     relaunch = False
     try:
         root = tk.Tk()
-        app = SkydiveOverlayApp(root)
+        app = SkydiveOverlayApp(root, instance_mode="desktop", instance_guard=guard)
         try:
             root.mainloop()
         finally:
@@ -1681,7 +1857,7 @@ def main() -> None:
             if not app.closing:
                 app.shutdown()
     finally:
-        mutex.release()
+        guard.release()
     if relaunch:
         launcher = Path(__file__).resolve().parent.parent / "LivePilot.pyw"
         subprocess.Popen([sys.executable, "-B", "-X", "utf8", str(launcher), "--classic"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

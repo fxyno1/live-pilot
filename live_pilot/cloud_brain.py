@@ -89,6 +89,7 @@ class BrainSettings:
     restore_anchor: bool = True
     thinking_mode: str = "low"  # "default" | "disabled" | "low" | "medium" | "high"
     auto_observe_after_action: bool = True
+    asr_backend: str = "hybrid"  # "hybrid" | "faster-whisper" | "sensevoice" | "qwen3-asr" | "auto"
 
     def __repr__(self) -> str:
         key_mask = "***" if self.api_key else ""
@@ -97,7 +98,8 @@ class BrainSettings:
             f"api_base={self.api_base!r}, api_key={key_mask!r}, "
             f"cloud_model={self.cloud_model!r}, vision_enabled={self.vision_enabled!r}, "
             f"restore_anchor={self.restore_anchor!r}, thinking_mode={self.thinking_mode!r}, "
-            f"auto_observe_after_action={self.auto_observe_after_action!r})"
+            f"auto_observe_after_action={self.auto_observe_after_action!r}, "
+            f"asr_backend={self.asr_backend!r})"
         )
 
     @property
@@ -114,6 +116,7 @@ class BrainSettings:
             "restore_anchor": self.restore_anchor,
             "thinking_mode": self.thinking_mode,
             "auto_observe_after_action": self.auto_observe_after_action,
+            "asr_backend": self.asr_backend,
         }
 
 
@@ -153,6 +156,9 @@ def load_settings(path: Optional[Path] = None) -> BrainSettings:
     tm_raw = str(data.get("thinking_mode") or "low").strip().lower()
     if tm_raw not in ("default", "disabled", "low", "medium", "high"):
         tm_raw = "low"
+    asr_raw = str(data.get("asr_backend") or "hybrid").strip().lower()
+    if asr_raw not in ("hybrid", "faster-whisper", "sensevoice", "qwen3-asr", "whisper-turbo", "auto"):
+        asr_raw = "hybrid"
     s = BrainSettings(
         provider="cloud" if str(data.get("provider") or "").lower() == "cloud" else "ollama",
         ollama_model=str(data.get("ollama_model") or DEFAULT_BRAIN_MODEL),
@@ -163,6 +169,7 @@ def load_settings(path: Optional[Path] = None) -> BrainSettings:
         restore_anchor=bool(data.get("restore_anchor", True)),
         thinking_mode=tm_raw,
         auto_observe_after_action=bool(data.get("auto_observe_after_action", True)),
+        asr_backend=asr_raw,
     )
     # Optional environment overrides (never persisted automatically)
     env_base = os.environ.get("LIVE_PILOT_API_BASE", "").strip()
@@ -311,8 +318,9 @@ class OpenAICompatBrainClient:
         self._closed = False
         self._last_vram_info: Dict[str, Any] = {"backend": "cloud"}
         self._conn_lock = threading.Lock()
-        self._conn: Optional[http.client.HTTPConnection] = None
-        self._conn_key: Optional[Tuple[str, str, int]] = None
+        self._conn_pool: List[Tuple[Tuple[str, str, int], http.client.HTTPConnection]] = []
+        self._inflight: Dict[int, http.client.HTTPConnection] = {}
+        self._tls = threading.local()
         self._ssl_ctx = ssl.create_default_context()
         self._last_net_metrics: Dict[str, Any] = {}
 
@@ -341,11 +349,35 @@ class OpenAICompatBrainClient:
 
     def _drop_conn(self) -> None:
         with self._conn_lock:
-            conn = self._conn
-            self._conn = None
-            self._conn_key = None
-        if conn is not None:
+            pooled = [c for _k, c in self._conn_pool]
+            self._conn_pool.clear()
+            active = list(self._inflight.values())
+            self._inflight.clear()
+        for conn in pooled + active:
             try:
+                conn.close()
+            except Exception:
+                pass
+
+    def cancel_inflight(self, token: Any = None) -> None:
+        """Immediately close in-flight socket(s) on barge-in/cancel so new turns NEVER block behind old requests."""
+        to_close: List[http.client.HTTPConnection] = []
+        with self._conn_lock:
+            if token is not None:
+                c = self._inflight.pop(id(token), None)
+                if c is not None:
+                    to_close.append(c)
+            else:
+                to_close = list(self._inflight.values())
+                self._inflight.clear()
+        for conn in to_close:
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
                 conn.close()
             except Exception:
                 pass
@@ -361,6 +393,8 @@ class OpenAICompatBrainClient:
         return s[:220]
 
     def _post_json_keepalive(self, url: str, payload: bytes, headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        """Non-blocking-pool keep-alive POST: releases `_conn_lock` during network I/O and aborts
+        immediately when the request's cancellation `token` is triggered (barge-in never blocks next turn!)."""
         parsed = urllib.parse.urlsplit(url)
         scheme = (parsed.scheme or "https").lower()
         host = parsed.hostname or ""
@@ -370,49 +404,75 @@ class OpenAICompatBrainClient:
             path = f"{path}?{parsed.query}"
         key = (scheme, host, port)
         req_headers = {**headers, "Connection": "keep-alive"}
+        tok = getattr(self._tls, "token", None)
 
         for attempt in range(2):
+            if tok is not None and tok.is_set():
+                raise Cancelled
             reused = False
             connect_ms = 0.0
+            conn: Optional[http.client.HTTPConnection] = None
             with self._conn_lock:
-                if self._conn is not None and self._conn_key == key:
-                    conn = self._conn
-                    conn.timeout = timeout_s
-                    reused = True
+                for idx, (pk, pc) in enumerate(self._conn_pool):
+                    if pk == key:
+                        self._conn_pool.pop(idx)
+                        conn = pc
+                        conn.timeout = timeout_s
+                        reused = True
+                        break
+            if conn is None:
+                t_c = time.perf_counter()
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(host, port, timeout=timeout_s, context=self._ssl_ctx)
                 else:
-                    if self._conn is not None:
-                        try:
-                            self._conn.close()
-                        except Exception:
-                            pass
-                    t_c = time.perf_counter()
-                    if scheme == "https":
-                        conn = http.client.HTTPSConnection(host, port, timeout=timeout_s, context=self._ssl_ctx)
-                    else:
-                        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
-                    conn.connect()
-                    connect_ms = round((time.perf_counter() - t_c) * 1000.0, 1)
-                    self._conn = conn
-                    self._conn_key = key
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+                conn.connect()
+                connect_ms = round((time.perf_counter() - t_c) * 1000.0, 1)
+
+            req_key = id(tok) if tok is not None else id(conn)
+            with self._conn_lock:
+                self._inflight[req_key] = conn
+
+            cancel_watcher_done = threading.Event()
+            if tok is not None:
+                def _watch_cancel(c_ref=conn, t_ref=tok, d_ref=cancel_watcher_done):
+                    while not d_ref.is_set():
+                        if t_ref.wait(timeout=0.05):
+                            if not d_ref.is_set():
+                                try:
+                                    s_ref = getattr(c_ref, "sock", None)
+                                    if s_ref is not None:
+                                        s_ref.shutdown(socket.SHUT_RDWR)
+                                except Exception:
+                                    pass
+                                try:
+                                    c_ref.close()
+                                except Exception:
+                                    pass
+                            return
+                threading.Thread(target=_watch_cancel, daemon=True).start()
 
             t_req = time.perf_counter()
+            reusable = False
             try:
-                with self._conn_lock:
-                    conn.request("POST", path, body=payload, headers=req_headers)
-                    resp = conn.getresponse()
-                    ttfb_ms = round((time.perf_counter() - t_req) * 1000.0, 1)
-                    t_rd = time.perf_counter()
-                    raw_bytes = resp.read()
-                    read_ms = round((time.perf_counter() - t_rd) * 1000.0, 1)
-                    status = int(resp.status)
-                    reason = str(resp.reason or "")
-                self._last_net_metrics = {
+                conn.request("POST", path, body=payload, headers=req_headers)
+                resp = conn.getresponse()
+                ttfb_ms = round((time.perf_counter() - t_req) * 1000.0, 1)
+                t_rd = time.perf_counter()
+                raw_bytes = resp.read()
+                read_ms = round((time.perf_counter() - t_rd) * 1000.0, 1)
+                status = int(resp.status)
+                reason = str(resp.reason or "")
+                reusable = (not resp.will_close) and (tok is None or not tok.is_set())
+                net_m = {
                     "transport": "keep_alive",
                     "reused_conn": reused,
                     "connect_ms": connect_ms,
                     "ttfb_ms": ttfb_ms,
                     "read_ms": read_ms,
                 }
+                self._tls.net_metrics = net_m
+                self._last_net_metrics = net_m
                 raw = raw_bytes.decode("utf-8", errors="replace")
                 if status >= 400:
                     detail = ""
@@ -424,9 +484,10 @@ class OpenAICompatBrainClient:
                     raise RuntimeError(f"HTTP {status}: {self._sanitize_error(detail)}") from None
                 return json.loads(raw)
             except (http.client.HTTPException, OSError, ssl.SSLError, socket.timeout, TimeoutError) as err:
-                self._drop_conn()
+                reusable = False
+                if tok is not None and tok.is_set():
+                    raise Cancelled from None
                 err_s = str(err)
-                # Retry once ONLY on transient transport drop/EOF before returning any tool calls
                 if attempt == 0 and (
                     reused
                     or "UNEXPECTED_EOF_WHILE_READING" in err_s
@@ -437,6 +498,19 @@ class OpenAICompatBrainClient:
                     time.sleep(0.15)
                     continue
                 raise RuntimeError(f"网络请求失败：{self._sanitize_error(err_s)}") from None
+            finally:
+                cancel_watcher_done.set()
+                with self._conn_lock:
+                    if self._inflight.get(req_key) is conn:
+                        self._inflight.pop(req_key, None)
+                    if reusable and not self._closed and len(self._conn_pool) < 4:
+                        self._conn_pool.append((key, conn))
+                        reusable = False
+                if not reusable:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         raise RuntimeError("网络请求失败：未知错误")
 
     def _post_json(self, body: Dict[str, Any], *, timeout_s: float) -> Dict[str, Any]:
@@ -554,19 +628,24 @@ class OpenAICompatBrainClient:
                 }
             body["response_format"] = {"type": "json_object"}
 
+        self._tls.token = token
+        self._tls.net_metrics = {}
         try:
-            resp = self._post_json(body, timeout_s=float(timeout_s or self.timeout_s))
-        except RuntimeError as err:
-            # Graceful fallback if a third-party gateway rejects thinking/reasoning_effort fields
-            low_err = str(err).lower()
-            if ("thinking" in body or "reasoning_effort" in body) and "http 400" in low_err and any(
-                k in low_err for k in ("thinking", "reasoning_effort", "unrecognized", "unknown parameter", "extra inputs")
-            ):
-                body.pop("thinking", None)
-                body.pop("reasoning_effort", None)
+            try:
                 resp = self._post_json(body, timeout_s=float(timeout_s or self.timeout_s))
-            else:
-                raise
+            except RuntimeError as err:
+                # Graceful fallback if a third-party gateway rejects thinking/reasoning_effort fields
+                low_err = str(err).lower()
+                if ("thinking" in body or "reasoning_effort" in body) and "http 400" in low_err and any(
+                    k in low_err for k in ("thinking", "reasoning_effort", "unrecognized", "unknown parameter", "extra inputs")
+                ):
+                    body.pop("thinking", None)
+                    body.pop("reasoning_effort", None)
+                    resp = self._post_json(body, timeout_s=float(timeout_s or self.timeout_s))
+                else:
+                    raise
+        finally:
+            self._tls.token = None
         check(token)
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         choices = resp.get("choices") or []
@@ -611,7 +690,7 @@ class OpenAICompatBrainClient:
             "reasoning_chars": len(reasoning_text),
             "finish_reason": finish_reason,
             "backend": "cloud",
-            **dict(self._last_net_metrics or {}),
+            **dict(getattr(self._tls, "net_metrics", None) or self._last_net_metrics or {}),
         }
         return tool_calls, content, meta
 
@@ -649,16 +728,20 @@ class OpenAICompatBrainClient:
             "response_format": {"type": "json_object"},
         }
         self._apply_thinking_params(body)
+        self._tls.token = token
         try:
-            resp = self._post_json(body, timeout_s=timeout_s)
-        except RuntimeError as err:
-            low = str(err).lower()
-            if ("thinking" in body or "reasoning_effort" in body) and "http 400" in low:
-                body.pop("thinking", None)
-                body.pop("reasoning_effort", None)
+            try:
                 resp = self._post_json(body, timeout_s=timeout_s)
-            else:
-                raise
+            except RuntimeError as err:
+                low = str(err).lower()
+                if ("thinking" in body or "reasoning_effort" in body) and "http 400" in low:
+                    body.pop("thinking", None)
+                    body.pop("reasoning_effort", None)
+                    resp = self._post_json(body, timeout_s=timeout_s)
+                else:
+                    raise
+        finally:
+            self._tls.token = None
         check(token)
         choices = resp.get("choices") or []
         raw = str((((choices[0].get("message") or {}).get("content")) or "") if choices else "").strip()

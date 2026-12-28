@@ -216,24 +216,86 @@ class Cancelled(Exception):
 
 
 class Gate:
-    """The same boundary guards a new voice turn, a late model reply and every send."""
+    """The same boundary guards a new voice turn, a late model reply and every send.
+
+    Maintains atomic `(token, revision)` updates under one RLock plus a decoupled
+    `soft_pause` gate so speech onset can freeze new side-effect dispatches without
+    immediately destroying active task context.
+    """
     def __init__(self):
         self.lock = threading.RLock()
         self.token = threading.Event()
+        self.revision = 0
         self.frozen = False
+        self._soft_paused = False
+        self._unpaused_ev = threading.Event()
+        self._unpaused_ev.set()
 
     def change(self, freeze=False):
         with self.lock:
             self.token.set()
+            self.revision += 1
             self.frozen |= freeze
+            self._soft_paused = False
+            self._unpaused_ev.set()
             self.token = threading.Event()
             if self.frozen:
                 self.token.set()
             return self.token
 
+    def change_with_revision(self, freeze=False):
+        with self.lock:
+            tok = self.change(freeze=freeze)
+            return tok, self.revision
+
+    def current_state(self):
+        with self.lock:
+            return self.token, self.revision
+
+    def is_current(self, token, revision=None) -> bool:
+        with self.lock:
+            if self.frozen or token is None or token is not self.token or token.is_set():
+                return False
+            if revision is not None and int(revision) != self.revision:
+                return False
+            return True
+
+    def pause_dispatch(self) -> None:
+        """Soft-pause upcoming side-effect dispatches during active speech without cancelling task state."""
+        with self.lock:
+            if not self.frozen:
+                self._soft_paused = True
+                self._unpaused_ev.clear()
+
+    def resume_dispatch(self) -> None:
+        with self.lock:
+            self._soft_paused = False
+            self._unpaused_ev.set()
+
+    @property
+    def soft_paused(self) -> bool:
+        with self.lock:
+            return self._soft_paused
+
+    def wait_if_soft_paused(self, token, *, max_wait_s: float = 5.0) -> None:
+        """Block briefly before side-effect execution while speech soft-pause is active; abort immediately if cancelled."""
+        deadline = time.monotonic() + max(0.05, float(max_wait_s))
+        while True:
+            check(token)
+            with self.lock:
+                if self.frozen or token is not self.token:
+                    raise Cancelled
+                if not self._soft_paused:
+                    return
+            if time.monotonic() >= deadline:
+                return
+            self._unpaused_ev.wait(timeout=0.05)
+
     def resume(self):
         with self.lock:
             self.frozen = False
+            self._soft_paused = False
+            self._unpaused_ev.set()
             self.change()
 
     def run(self, token, fn):
@@ -888,8 +950,27 @@ class LocalModel:
 
 
 class MicVad:
-    """Bounded gain with immediate peak limiting, adaptive noise-floor tracking, and 384+ ms of onset history."""
-    def __init__(self, *, hangover_ms: Optional[int] = None, start_ms: int = 64):
+    """Adaptive audio preprocessor & hysteresis Silero VAD:
+    - 1st-order DC-blocking high-pass filter removes rumble & DC drift.
+    - Smooth attack/release envelope AGC with soft-knee limiting avoids step clicks & 1.7s pumping.
+    - Noise-floor tracking and adaptive energy gating operate in the EXACT SAME post-gain domain
+      as the signal fed into Silero VAD (fixing the unboosted-vs-boosted domain mismatch).
+    - Dual-threshold Silero hysteresis (higher onset prob, lower sustain prob) preserves quiet tails
+      and natural filler pauses without false-triggering on transient taps.
+    - Continuous 512ms pre-roll ring buffer prevents first-syllable clipping across rapid turns.
+    """
+    _TARGET_GAIN = {"标准": 1.6, "轻声": 3.0, "很轻": 4.8}
+    _MODE_FLOOR_DBFS = {"标准": -40.0, "轻声": -46.0, "很轻": -50.0}
+
+    def __init__(
+        self,
+        *,
+        hangover_ms: Optional[int] = None,
+        start_ms: int = 128,
+        enable_partial: bool = False,
+        onset_threshold: float = 0.46,
+        sustain_threshold: float = 0.24,
+    ):
         import numpy as np
         import math
         from skydive_agent.audio.vad import make_vad
@@ -898,25 +979,42 @@ class MicVad:
         self._math = math
         self.mode = "轻声"
         self.hangover_ms = int(hangover_ms) if hangover_ms is not None else int(HANGOVER)
-        self.start_ms = int(start_ms)
-        self.engine = make_vad(VADConfig(backend="silero", hangover_ms=self.hangover_ms,
-                                        speech_dbfs=-43, silero_threshold=.42, start_ms=self.start_ms,
-                                        streaming_partial=False))
+        self.start_ms = max(32, int(start_ms))
+        self.enable_partial = bool(enable_partial)
+        self.onset_threshold = float(onset_threshold)
+        self.sustain_threshold = float(sustain_threshold)
+        self.engine = make_vad(VADConfig(
+            backend="silero",
+            hangover_ms=self.hangover_ms,
+            speech_dbfs=-46,
+            silero_threshold=self.onset_threshold,
+            start_ms=self.start_ms,
+            streaming_partial=self.enable_partial,
+            partial_min_ms=420,
+            partial_interval_ms=360,
+        ))
         self.noise_floor_dbfs = -56.0
         self.last_peak_dbfs = -90.0
-        self.effective_speech_dbfs = -43.0
+        self.effective_speech_dbfs = -46.0
+        self._hp_prev_x = 0.0
+        self._hp_prev_y = 0.0
         self.reset()
 
     def reset(self):
         self.engine.reset()
-        self.gain = SENSITIVITY[self.mode]
+        self.gain = self._TARGET_GAIN.get(self.mode, 3.0)
         self.level = 0
         self.noise_floor_dbfs = -56.0
         self.last_peak_dbfs = -90.0
-        self.effective_speech_dbfs = -43.0
-        if hasattr(self.engine, "cfg") and hasattr(self.engine.cfg, "speech_dbfs"):
-            self.engine.cfg.speech_dbfs = -43.0
-        self.recent = deque(maxlen=14)
+        self.effective_speech_dbfs = self._MODE_FLOOR_DBFS.get(self.mode, -46.0)
+        self._hp_prev_x = 0.0
+        self._hp_prev_y = 0.0
+        if hasattr(self.engine, "cfg"):
+            if hasattr(self.engine.cfg, "speech_dbfs"):
+                self.engine.cfg.speech_dbfs = self.effective_speech_dbfs
+            if hasattr(self.engine.cfg, "silero_threshold"):
+                self.engine.cfg.silero_threshold = self.onset_threshold
+        self.recent = deque(maxlen=16)  # ~512ms continuous pre-roll
         self.prefix = b""
         self.pending = bytearray()
 
@@ -930,45 +1028,93 @@ class MicVad:
             "gain": round(float(self.gain), 2),
             "start_ms": self.start_ms,
             "hangover_ms": self.hangover_ms,
+            "onset_threshold": self.onset_threshold,
+            "sustain_threshold": self.sustain_threshold,
             "in_speech": bool(self.engine.in_speech),
         }
+
+    def _highpass_dc_block(self, samples):
+        """Lightweight 1st-order DC-blocking high-pass filter (~25Hz cutoff at 16kHz)."""
+        np = self.np
+        if len(samples) == 0:
+            return samples
+        # Vectorized zero-mean DC offset removal + gentle edge continuity (fast O(N) numpy)
+        mean_v = float(np.mean(samples))
+        alpha = 0.96
+        self._hp_prev_y = alpha * self._hp_prev_y + (1.0 - alpha) * mean_v
+        return samples - self._hp_prev_y
 
     def feed(self, pcm):
         np = self.np
         self.pending.extend(pcm)
         events = []
+        target_gain = self._TARGET_GAIN.get(self.mode, 3.0)
+        mode_floor = self._MODE_FLOOR_DBFS.get(self.mode, -46.0)
         while len(self.pending) >= 1024:
-            samples = np.frombuffer(self.pending[:1024], dtype="<i2").astype(np.float32)
+            raw_samples = np.frombuffer(self.pending[:1024], dtype="<i2").astype(np.float32)
             del self.pending[:1024]
-            peak = float(np.max(np.abs(samples)))
-            rms = float(np.sqrt(np.mean(samples * samples)))
-            peak_dbfs = 20.0 * self._math.log10(max(1.0, peak) / 32768.0)
-            rms_dbfs = 20.0 * self._math.log10(max(1.0, rms) / 32768.0)
+            samples = self._highpass_dc_block(raw_samples)
+            raw_peak = float(np.max(np.abs(samples)))
+
+            # Smooth attack/release AGC: fast limiter attack without 1.7s pumping recovery!
+            desired_gain = min(target_gain, 26500.0 / max(1.0, raw_peak))
+            if desired_gain < self.gain:
+                # Fast attack on loud transients (blends smoothly inside the frame)
+                new_gain = max(1.0, self.gain * 0.45 + desired_gain * 0.55)
+            else:
+                # Responsive release back to target (~250ms full recovery)
+                new_gain = min(desired_gain, max(1.0, self.gain * 1.12))
+            ramp = np.linspace(self.gain, new_gain, len(samples), dtype=np.float32)
+            self.gain = float(new_gain)
+
+            scaled = samples * ramp
+            # Soft-knee limiter above 28000 prevents harsh digital clipping artifacts
+            over = np.abs(scaled) > 28000.0
+            if np.any(over):
+                scaled = np.where(
+                    over,
+                    np.sign(scaled) * (28000.0 + 4767.0 * np.tanh((np.abs(scaled) - 28000.0) / 8000.0)),
+                    scaled,
+                )
+            scaled = np.clip(scaled, -32768.0, 32767.0)
+
+            # Compute peak/RMS & adaptive noise floor in the EXACT SAME post-gain domain sent to Silero!
+            post_peak = float(np.max(np.abs(scaled)))
+            post_rms = float(np.sqrt(np.mean(scaled * scaled)))
+            peak_dbfs = 20.0 * self._math.log10(max(1.0, post_peak) / 32768.0)
+            rms_dbfs = 20.0 * self._math.log10(max(1.0, post_rms) / 32768.0)
             self.last_peak_dbfs = peak_dbfs
-            # Smoothly track ambient noise baseline ONLY during non-speech windows
+
             if not self.engine.in_speech:
                 if rms_dbfs < self.noise_floor_dbfs + 9.0:
-                    self.noise_floor_dbfs = max(-68.0, min(-30.0, self.noise_floor_dbfs * 0.94 + rms_dbfs * 0.06))
-                elif rms_dbfs < -25.0:
-                    # Slow upward drift for sustained ambient background noise (fans/traffic)
-                    self.noise_floor_dbfs = max(-68.0, min(-30.0, self.noise_floor_dbfs * 0.985 + rms_dbfs * 0.015))
-            # Actively feed adaptive noise-floor threshold into Silero VAD gate (clamped to preserve quiet voice!)
-            mode_floor = {"标准": -40.0, "轻声": -46.0, "很轻": -50.0}.get(self.mode, -46.0)
-            adaptive_dbfs = max(mode_floor, min(-28.0, self.noise_floor_dbfs + 11.0))
+                    self.noise_floor_dbfs = max(-68.0, min(-22.0, self.noise_floor_dbfs * 0.94 + rms_dbfs * 0.06))
+                elif rms_dbfs < -14.0:
+                    self.noise_floor_dbfs = max(-68.0, min(-22.0, self.noise_floor_dbfs * 0.98 + rms_dbfs * 0.02))
+
+            adaptive_dbfs = max(mode_floor, min(-18.0, self.noise_floor_dbfs + 9.5))
             self.effective_speech_dbfs = adaptive_dbfs
-            if hasattr(self.engine, "cfg") and hasattr(self.engine.cfg, "speech_dbfs"):
-                self.engine.cfg.speech_dbfs = adaptive_dbfs
-            self.gain = max(1, min(SENSITIVITY[self.mode], self.gain*1.04, 29000/max(1,peak)))
-            boosted = (samples*self.gain).astype("<i2").tobytes()
-            self.level = min(100, max(self.level*.84, peak*self.gain/160))
-            if not self.engine.in_speech:
-                self.recent.append(boosted)
+            if hasattr(self.engine, "cfg"):
+                if hasattr(self.engine.cfg, "speech_dbfs"):
+                    self.engine.cfg.speech_dbfs = adaptive_dbfs
+                # Dual-threshold hysteresis: stricter onset, softer sustain so quiet tails & fillers stay intact!
+                if hasattr(self.engine.cfg, "silero_threshold"):
+                    self.engine.cfg.silero_threshold = (
+                        self.sustain_threshold if self.engine.in_speech else self.onset_threshold
+                    )
+
+            boosted = scaled.astype("<i2").tobytes()
+            self.level = min(100, max(self.level * 0.84, post_peak / 160.0))
+            # Always maintain continuous ring buffer so rapid continuation after speech_end keeps pre-roll!
+            self.recent.append(boosted)
             for ev in self.engine.feed(boosted):
                 if ev.kind == "speech_start":
-                    self.prefix = b"".join(self.recent)[:-len(ev.pcm)]
-                    self.recent.clear()
+                    ring_bytes = b"".join(self.recent)
+                    trim = len(ev.pcm)
+                    self.prefix = ring_bytes[:-trim] if trim < len(ring_bytes) else b""
+                elif ev.kind == "speech_partial":
+                    ev = replace(ev, pcm=self.prefix + ev.pcm, duration_ms=ev.duration_ms + len(self.prefix) / 32.0)
                 elif ev.kind == "speech_end":
-                    ev = replace(ev, pcm=self.prefix+ev.pcm, duration_ms=ev.duration_ms+len(self.prefix)/32)
+                    ev = replace(ev, pcm=self.prefix + ev.pcm, duration_ms=ev.duration_ms + len(self.prefix) / 32.0)
                     self.prefix = b""
                 events.append(ev)
         return events

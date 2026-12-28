@@ -877,37 +877,76 @@ def build_default_tool_registry(
         return ToolResult(True, "ok", verified=True, data={"candidates": [c.to_compact_dict() for c in cands[:12]]})
 
     def _h_launch_application(args: Dict[str, Any], token: Any) -> ToolResult:
+        from .input_target import strip_invisible_format_chars
         on_status("正在打开应用")
-        app_id_or_target = str(args.get("launch_target") or args.get("app_id") or "")
-        name_hint = str(args.get("name") or "")
+        app_id_or_target = str(args.get("launch_target") or args.get("app_id") or "").strip()
+        name_hint = str(args.get("name") or "").strip()
         # Look up in index so arbitrary strings are never executed!
         installed = app_index.get_installed()
         entry = next((e for e in installed if e.launch_target == app_id_or_target or e.app_id == app_id_or_target), None)
-        if entry is None and name_hint:
-            hits = app_index.search_apps(name_hint, limit=3, exclude_hwnds=exclude_hwnds_getter())
+        resolved_exe = (entry.exe_name if entry is not None else "").lower()
+        resolved_name = (entry.name if entry is not None else name_hint).strip()
+
+        # If model passed a human display name in `launch_target` (e.g. "Microsoft Edge") without `name`,
+        # safely resolve via local `app_index.search_apps` (never executes arbitrary unindexed strings!).
+        search_hint = name_hint or (
+            app_id_or_target
+            if app_id_or_target and not app_id_or_target.lower().startswith("shell:") and "\\" not in app_id_or_target and "/" not in app_id_or_target
+            else ""
+        )
+        if entry is None and search_hint:
+            hits = app_index.search_apps(search_hint, limit=3, exclude_hwnds=exclude_hwnds_getter())
             if len(hits) == 1 and hits[0].launch_target:
                 entry_target = hits[0].launch_target
-            elif hits and hits[0].match_score >= 0.92 and hits[0].launch_target:
+                resolved_exe = (hits[0].exe_name or "").lower()
+                resolved_name = hits[0].name or search_hint
+            elif hits and hits[0].match_score >= 0.90 and hits[0].launch_target:
                 entry_target = hits[0].launch_target
+                resolved_exe = (hits[0].exe_name or "").lower()
+                resolved_name = hits[0].name or search_hint
             else:
                 return ToolResult(False, "ambiguous" if len(hits) > 1 else "not_found", data={"candidates": [c.to_compact_dict() for c in hits]}, error="请指定具体的 launch_target 或消歧编号")
         elif entry is not None:
             entry_target = entry.launch_target
+            # Resolve missing exe_name on `start_apps` entries (e.g. `shell:AppsFolder\MSEdge`) using merged index!
+            if not resolved_exe and resolved_name:
+                try:
+                    m_hits = app_index.search_apps(resolved_name, limit=3, exclude_hwnds=exclude_hwnds_getter())
+                    for mh in m_hits:
+                        if mh.exe_name and (mh.launch_target == entry_target or entry_target in (mh.alt_launch_targets or ()) or mh.match_score >= 0.90):
+                            resolved_exe = mh.exe_name.lower()
+                            break
+                except Exception:
+                    pass
         else:
             return ToolResult(False, "not_indexed", error="未在本地应用索引中找到该启动目标，请先调用 search_apps")
 
+        def _clean_match_str(s: str) -> str:
+            return strip_invisible_format_chars(s or "").strip().casefold()
+
+        def _window_matches_launched(w: WindowInfo) -> bool:
+            w_exe = (w.exe_name or "").lower()
+            if resolved_exe and w_exe and w_exe == resolved_exe:
+                return True
+            t_name = _clean_match_str(resolved_name)
+            if not t_name:
+                return False
+            w_app = _clean_match_str(w.display_app_name or "")
+            w_ttl = _clean_match_str(w.title or "")
+            if w_app and (w_app == t_name or w_app in t_name or t_name in w_app):
+                return True
+            if w_ttl and t_name in w_ttl:
+                return True
+            # Also check clean key without spaces/invisible chars (handles "Microsoft\u200b Edge" vs "Microsoft Edge")
+            t_compact = re.sub(r"\s+", "", t_name)
+            w_ttl_compact = re.sub(r"\s+", "", w_ttl)
+            if t_compact and len(t_compact) >= 3 and t_compact in w_ttl_compact:
+                return True
+            return False
+
         # Duplicate-launch guard: if this app already has an open window, reuse & activate it instead of opening a second instance!
         cur_open = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
-        target_exe = (entry.exe_name if entry is not None else "").lower()
-        target_name_k = (entry.name if entry is not None else name_hint).strip().casefold()
-        existing = None
-        for w in cur_open:
-            if target_exe and w.exe_name and w.exe_name.lower() == target_exe:
-                existing = w
-                break
-            if target_name_k and w.display_app_name and w.display_app_name.strip().casefold() == target_name_k:
-                existing = w
-                break
+        existing = next((w for w in cur_open if _window_matches_launched(w)), None)
         if existing is not None:
             on_status("正在切换窗口")
             ok_act = activate_window_hwnd(existing.hwnd, existing.pid, token, timeout_s=1.5)
@@ -927,38 +966,30 @@ def build_default_tool_registry(
         ok, info = app_index.launch_app(entry_target, token)
         if not ok:
             return ToolResult(False, "launch_failed", error=info, side_effect=True)
-        if entry is not None:
-            app_index.record_mention(entry.name)
-        # Wait briefly for a matching new window to appear so follow-up steps can bind it!
+        if resolved_name:
+            app_index.record_mention(resolved_name)
+        # Wait briefly for a matching new visible window to appear so follow-up steps can bind it!
         new_win: Optional[WindowInfo] = None
         deadline = time.perf_counter() + 4.5
         while time.perf_counter() < deadline:
             check(token)
-            token.wait(0.25)
+            token.wait(0.18)
             cur_wins = app_index.running_windows(exclude_hwnds=exclude_hwnds_getter())
-            added = [w for w in cur_wins if w.hwnd not in before_hwnds]
+            added = [w for w in cur_wins if w.hwnd not in before_hwnds and not w.is_minimized]
+            if not added:
+                added = [w for w in cur_wins if w.hwnd not in before_hwnds]
             if added:
-                if entry and entry.exe_name:
-                    exact = [w for w in added if w.exe_name.lower() == entry.exe_name.lower()]
-                    if exact:
-                        new_win = exact[0]
-                        break
-                elif target_name_k:
-                    matched_name = [
-                        w for w in added
-                        if target_name_k in (w.display_app_name or "").casefold()
-                        or target_name_k in (w.title or "").casefold()
-                    ]
-                    if matched_name:
-                        new_win = matched_name[0]
-                        break
-                else:
+                matched = [w for w in added if _window_matches_launched(w)]
+                if matched:
+                    new_win = matched[0]
+                    break
+                # If exactly one brand-new visible top-level window appeared after >=0.7s, bind it cleanly
+                if len(added) == 1 and (deadline - time.perf_counter()) <= 3.8:
                     new_win = added[0]
                     break
         if new_win is not None:
             activated = activate_window_hwnd(new_win.hwnd, new_win.pid, token, timeout_s=1.2)
-            if activated:
-                screen_agent.bind_window(new_win)
+            screen_agent.bind_window(new_win)
             return ToolResult(True, "launched", verified=bool(activated), side_effect=True, data={"info": info, "hwnd": new_win.hwnd, "pid": new_win.pid, "title": new_win.title[:60], "exe": new_win.exe_name, "foreground": activated})
         return ToolResult(True, "launched_pending_window", verified=False, side_effect=True, data={"info": info})
 
@@ -1512,53 +1543,71 @@ def build_default_tool_registry(
                 pass
         return rec
 
-    def _recipients_match(expected: Dict[str, Any], current: Dict[str, Any]) -> Tuple[bool, str]:
-        exp_fg = int(expected.get("fg_hwnd") or 0)
-        cur_fg = int(current.get("fg_hwnd") or 0)
-        if exp_fg and cur_fg != exp_fg:
-            return (False, "fg_hwnd_changed")
-        exp_uia = str(expected.get("uia_id") or "")
-        cur_uia = str(current.get("uia_id") or "")
-        exp_foc = int(expected.get("focus_hwnd") or 0)
-        cur_foc = int(current.get("focus_hwnd") or 0)
-        if exp_foc and cur_foc != exp_foc:
-            # Allow ONLY Chromium's outer-frame -> embedded-render-host promotion when the exact
-            # verified UIA element identity (including RuntimeId) is strictly unchanged.
-            is_same_host_promotion = (
-                bool(exp_uia)
-                and cur_uia == exp_uia
-                and exp_fg > 0
-                and cur_fg == exp_fg
-                and exp_foc == exp_fg
-                and f"|rt:42.{cur_foc}." in cur_uia
+    def _recipients_match(
+        expected: Dict[str, Any],
+        current: Dict[str, Any],
+        *,
+        phase: str = "during_write",
+        click_xy: Optional[Tuple[int, int]] = None,
+        write_verified: bool = False,
+    ) -> Tuple[bool, str]:
+        from .input_target import check_recipient_transition
+        ok_t, why_t = check_recipient_transition(
+            expected,
+            current,
+            phase=phase,
+            click_xy=click_xy,
+            write_verified=write_verified,
+        )
+        return (ok_t, "" if ok_t else why_t)
+
+    def _try_native_child_edit_write(target_hwnd: int, text: str, *, clear_first: bool = False) -> Tuple[bool, str]:
+        """Tier 2 background input: send EM_REPLACESEL directly to verified native Win32 Edit/RichEdit child HWND
+        without stealing focus, moving OS mouse, or touching clipboard."""
+        if not target_hwnd or not hasattr(ctypes, "windll"):
+            return (False, "unsupported")
+        try:
+            u32 = ctypes.windll.user32
+            EM_SETSEL = 0x00B1
+            EM_REPLACESEL = 0x00C2
+            SMTO_ABORTIFHUNG = 0x0002
+            res_out = ctypes.c_size_t(0)
+            if clear_first:
+                u32.SendMessageTimeoutW(ctypes.c_void_p(int(target_hwnd)), EM_SETSEL, 0, -1, SMTO_ABORTIFHUNG, 500, ctypes.byref(res_out))
+            buf = ctypes.create_unicode_buffer(text)
+            ok_sm = u32.SendMessageTimeoutW(
+                ctypes.c_void_p(int(target_hwnd)),
+                EM_REPLACESEL,
+                1,
+                ctypes.cast(buf, ctypes.c_void_p),
+                SMTO_ABORTIFHUNG,
+                800,
+                ctypes.byref(res_out),
             )
-            if not is_same_host_promotion:
-                return (False, "focus_hwnd_changed")
-        exp_caret = int(expected.get("caret_hwnd") or 0)
-        cur_caret = int(current.get("caret_hwnd") or 0)
-        if exp_caret and cur_caret and cur_caret != exp_caret:
-            return (False, "caret_hwnd_changed")
-        if exp_uia:
-            if not cur_uia:
-                return (False, "recipient_unverifiable")
-            if cur_uia != exp_uia:
-                return (False, "uia_element_changed")
-        return (True, "")
+            return (bool(ok_sm), "native_child_em_replacesel" if ok_sm else "send_timeout")
+        except Exception as exc:
+            return (False, str(exc)[:80])
 
     def _ensure_target_foreground_for_kbd(token: Any, *, expected_hwnd: int = 0) -> None:
-        """If Pilot's own bar holds focus, return focus to bound target (or current foreground window in visual mode)
-        and briefly wait out post-Enter idle debounce so keyboard commands don't self-block.
-
-        When `expected_hwnd` is given, NEVER silently re-bind to a different foreground window!
-        """
+        """If Pilot's own bar OR an empty Desktop Shell window holds focus, return focus to bound target
+        without ever stealing focus from another active user application window!"""
         fg_now = int(get_foreground_focus_info().get("fg_hwnd") or 0)
         excl = set(exclude_hwnds_getter())
         cur = getattr(screen_agent, "active_target", None)
         if expected_hwnd and fg_now and fg_now != expected_hwnd:
             return
         if visual_mouse is not None and fg_now and fg_now not in excl and not expected_hwnd:
+            prev_cur = cur
             _sync_target_from_hwnd(fg_now)
             cur = getattr(screen_agent, "active_target", cur)
+            # If fg_now was Desktop/Shell (filtered out of running_windows, so sync did not bind fg_now),
+            # activate our already-bound target window cleanly instead of failing with background_keyboard_forbidden!
+            if cur is not None and int(getattr(cur, "hwnd", 0)) and int(cur.hwnd) != fg_now:
+                fg_is_work_win = any(int(w.hwnd) == fg_now for w in app_index.running_windows(exclude_hwnds=exclude_hwnds_getter()))
+                if not fg_is_work_win:
+                    activate_window_hwnd(int(cur.hwnd), int(getattr(cur, "pid", 0)), token, timeout_s=1.2)
+            elif prev_cur is None and cur is None:
+                pass
         elif not expected_hwnd and cur is not None and int(getattr(cur, "hwnd", 0)) and fg_now != int(cur.hwnd):
             activate_window_hwnd(int(cur.hwnd), int(getattr(cur, "pid", 0)), token, timeout_s=1.2)
         idle_fn = getattr(screen_agent, "is_user_idle", None)
@@ -1585,7 +1634,7 @@ def build_default_tool_registry(
         rec_before = expected_rec if isinstance(expected_rec, dict) else _capture_input_recipient(uia)
         if isinstance(expected_rec, dict):
             cur_pre = _capture_input_recipient(uia)
-            ok_r, r_why = _recipients_match(expected_rec, cur_pre)
+            ok_r, r_why = _recipients_match(expected_rec, cur_pre, phase="pre_write", click_xy=target_xy)
             if not ok_r:
                 return ToolResult(
                     False,
@@ -1596,6 +1645,9 @@ def build_default_tool_registry(
                     data={"typed": False, "submitted": False, "reason": r_why, "recipient_before": expected_rec, "recipient_after": cur_pre},
                     error=f"输入前焦点目标发生变化（{r_why}），已停止输入",
                 )
+            # If click triggered a legitimate same-window container -> inner edit convergence, lock onto the settled edit!
+            if cur_pre.get("uia_id") and cur_pre.get("uia_id") != expected_rec.get("uia_id"):
+                rec_before = cur_pre
         # In Skydive-style visual mode, PREFER element-bound UIA ValuePattern.SetValue
         # onto the exact verified focused element (by RuntimeId) so JS focus shifts inside
         # `input` callbacks can NEVER spill characters into a wrong target box B!
@@ -1636,11 +1688,53 @@ def build_default_tool_registry(
                     fv_res = {"ok": False, "status": "outcome_unknown", "outcome_unknown": True, "error": str(exc)[:120]}
                 if isinstance(fv_res, dict):
                     fv_status = str(fv_res.get("status") or "")
-                    if fv_status != "value_pattern_unsupported":
+                    fv_match_kind = str(fv_res.get("match_kind") or "")
+                    is_deterministic_noop = (
+                        (fv_status == "no_op_unchanged" or fv_match_kind == "no_op_unchanged")
+                        and not bool(fv_res.get("outcome_unknown", False))
+                    )
+                    if fv_status != "value_pattern_unsupported" and not is_deterministic_noop:
                         rec_after = _capture_input_recipient(uia)
-                        ok_same, drift_why = _recipients_match(rec_before, rec_after)
-                        drifted = bool(fv_res.get("focus_changed")) or (not ok_same)
                         verified_ok = bool(fv_res.get("verified"))
+                        ok_same, drift_why = _recipients_match(
+                            rec_before,
+                            rec_after,
+                            phase="post_write",
+                            click_xy=target_xy,
+                            write_verified=verified_ok,
+                        )
+                        # Also respect worker-side after_identity check using the same structural verifier
+                        worker_drifted = bool(fv_res.get("focus_changed"))
+                        if worker_drifted and verified_ok and ok_same:
+                            # Build worker-observed after recipient to double-check structural safety
+                            w_after_rec = {
+                                "fg_hwnd": rec_after.get("fg_hwnd") or rec_before.get("fg_hwnd"),
+                                "focus_hwnd": fv_res.get("after_hwnd") or rec_after.get("focus_hwnd"),
+                                "uia_id": str(fv_res.get("after_identity") or rec_after.get("uia_id") or ""),
+                                "uia_meta": {
+                                    "pid": fv_res.get("after_pid") or (rec_after.get("uia_meta") or {}).get("pid"),
+                                    "runtime_id": fv_res.get("after_runtime_id") or "",
+                                    "parent_runtime_id": fv_res.get("after_parent_runtime_id") or (rec_after.get("uia_meta") or {}).get("parent_runtime_id") or "",
+                                    "automation_id": fv_res.get("after_automation_id") or "",
+                                    "control_type": fv_res.get("after_control_type") or (rec_after.get("uia_meta") or {}).get("control_type") or "",
+                                    "class_name": fv_res.get("after_class_name") or "",
+                                    "is_password": bool(fv_res.get("after_is_password", False)),
+                                    "editable": bool((rec_after.get("uia_meta") or {}).get("editable", False)),
+                                    "bounds": fv_res.get("after_bounds") or (rec_after.get("uia_meta") or {}).get("bounds"),
+                                },
+                            }
+                            ok_w, why_w = _recipients_match(
+                                rec_before,
+                                w_after_rec,
+                                phase="post_write",
+                                click_xy=target_xy,
+                                write_verified=verified_ok,
+                            )
+                            if ok_w:
+                                worker_drifted = False
+                            else:
+                                drift_why = why_w
+                        drifted = worker_drifted or (not ok_same)
                         if drifted:
                             return ToolResult(
                                 False,
@@ -1655,6 +1749,9 @@ def build_default_tool_registry(
                                     "submitted": False,
                                     "focus_changed": True,
                                     "wrong_target_chars": 0,
+                                    "match_kind": fv_match_kind,
+                                    "before_len": fv_res.get("before_len"),
+                                    "after_len": fv_res.get("actual_len"),
                                     "reason": drift_why or str(fv_res.get("error") or "uia_element_changed"),
                                     "as_draft": as_draft,
                                     "hwnd": snap.hwnd,
@@ -1664,7 +1761,7 @@ def build_default_tool_registry(
                                 },
                                 error=f"目标写入后焦点发生变化（{drift_why or fv_res.get('error') or 'uia_element_changed'}），已阻止回车提交（未向错误输入框写字）",
                             )
-                        if fv_res.get("ok") and verified_ok:
+                        if verified_ok and (fv_res.get("ok") or ok_same):
                             return ToolResult(
                                 True,
                                 "typed",
@@ -1676,6 +1773,11 @@ def build_default_tool_registry(
                                     "typed": True,
                                     "submitted": False,
                                     "wrong_target_chars": 0,
+                                    "match_kind": fv_match_kind or "exact_verified",
+                                    "has_autocomplete_suffix": bool(fv_res.get("has_autocomplete_suffix", False)),
+                                    "read_channel": str(fv_res.get("read_channel") or "value_pattern"),
+                                    "before_len": fv_res.get("before_len"),
+                                    "after_len": fv_res.get("actual_len"),
                                     "as_draft": as_draft,
                                     "hwnd": snap.hwnd,
                                     "focus_hwnd": rec_after["focus_hwnd"],
@@ -1694,6 +1796,9 @@ def build_default_tool_registry(
                                 "delivery": "uia_focused_value",
                                 "typed": False,
                                 "submitted": False,
+                                "match_kind": fv_match_kind,
+                                "before_len": fv_res.get("before_len"),
+                                "after_len": fv_res.get("actual_len"),
                                 "reason": str(fv_res.get("error") or fv_status),
                                 "hwnd": snap.hwnd,
                                 "recipient_before": rec_before,
@@ -1702,7 +1807,38 @@ def build_default_tool_registry(
                             error=f"直接写入目标控件未完成（{fv_res.get('error') or fv_status}），已停止以避免串框",
                         )
 
-            # Fallback ONLY when ValuePattern is unsupported (or OmniboxViewViews / as_draft / mock without set_focused_value).
+            # Tier 2: Background native Win32 child edit message (EM_REPLACESEL) when target is a verified
+            # native Win32 edit child HWND (zero focus steal, zero OS mouse, zero clipboard!).
+            from .input_target import profile_from_recipient
+            t_prof = profile_from_recipient(rec_before)
+            if t_prof.is_native_child_edit and not t_prof.is_password and not t_prof.is_readonly and not as_draft:
+                ok_t2, _why_t2 = _try_native_child_edit_write(t_prof.focus_hwnd, text, clear_first=clear_first)
+                if ok_t2:
+                    rec_after_t2 = _capture_input_recipient(uia)
+                    ok_s2, _ = _recipients_match(rec_before, rec_after_t2, phase="post_write", click_xy=target_xy, write_verified=True)
+                    after_vlen = (rec_after_t2.get("uia_meta") or {}).get("value_len", -1)
+                    if ok_s2 and (after_vlen == len(text) or after_vlen >= len(text)):
+                        return ToolResult(
+                            True,
+                            "typed",
+                            verified=True,
+                            side_effect=True,
+                            data={
+                                "delivery": "native_child_em_replacesel",
+                                "text": text,
+                                "typed": True,
+                                "submitted": False,
+                                "wrong_target_chars": 0,
+                                "as_draft": as_draft,
+                                "hwnd": snap.hwnd,
+                                "focus_hwnd": rec_after_t2["focus_hwnd"],
+                                "recipient": rec_after_t2,
+                            },
+                        )
+
+            # Tier 3 Fallback ONLY when ValuePattern is unsupported, deterministic `no_op_unchanged` (zero side-effect!),
+            # OmniboxViewViews, as_draft, or mock without set_focused_value.
+            # NEVER reached after `outcome_unknown=True`!
             # Check recipient identity BEFORE EVERY SINGLE CHARACTER chunk (chunk_size=1 when UIA ID is locked)
             # and stop immediately on any drift or unverifiable recipient (partial_typed, NEVER auto-retry).
             # If a UIA worker failed or returned an empty identity,
@@ -1996,15 +2132,24 @@ def build_default_tool_registry(
                 data={**t_res.data, "submitted": False, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions)},
             )
 
-        # If canvas-backed app dynamically promoted focus once (non-editable Group/Document -> Edit),
-        # lock subsequent Enter verification onto that exact newly promoted Edit's RuntimeId!
-        if bool((t_res.data or {}).get("promoted_from_canvas")) and isinstance((t_res.data or {}).get("recipient"), dict):
-            expected_rec = t_res.data["recipient"]
+        # If focus legally converged onto a settled child edit or canvas-promoted Edit, update expected_rec!
+        if isinstance((t_res.data or {}).get("recipient"), dict):
+            new_r = t_res.data["recipient"]
+            if bool((t_res.data or {}).get("promoted_from_canvas")) or (
+                new_r.get("uia_id")
+                and new_r.get("uia_id") != expected_rec.get("uia_id")
+                and _recipients_match(expected_rec, new_r, phase="post_write", click_xy=args.get("_target_xy"), write_verified=True)[0]
+            ):
+                expected_rec = new_r
+
+        # If browser omnibox appended an inline autocomplete suffix, clear the highlighted suffix before Enter!
+        if bool((t_res.data or {}).get("has_autocomplete_suffix", False)):
+            _h_hotkey({"combo": "delete", "_expected_recipient": expected_rec}, token)
 
         # Re-check recipient BEFORE brief wait AND AGAIN right AFTER wait (immediately before Enter!)
         check(token)
         cur_rec1 = _capture_input_recipient(uia)
-        ok_1, why_1 = _recipients_match(expected_rec, cur_rec1)
+        ok_1, why_1 = _recipients_match(expected_rec, cur_rec1, phase="post_write", click_xy=args.get("_target_xy"), write_verified=True)
         if not ok_1:
             return ToolResult(
                 False,
@@ -2018,7 +2163,7 @@ def build_default_tool_registry(
         token.wait(0.04)
         check(token)
         cur_rec2 = _capture_input_recipient(uia)
-        ok_2, why_2 = _recipients_match(expected_rec, cur_rec2)
+        ok_2, why_2 = _recipients_match(expected_rec, cur_rec2, phase="post_write", click_xy=args.get("_target_xy"), write_verified=True)
         if not ok_2:
             return ToolResult(
                 False,
@@ -2029,7 +2174,21 @@ def build_default_tool_registry(
                 data={"typed": True, "submitted": False, "reason": why_2, "recipient_before": expected_rec, "recipient_after": cur_rec2, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "after_wait_before_enter"},
                 error=f"等待提交前焦点接收者发生变化（{why_2}），已取消回车提交",
             )
-        e_res = _h_hotkey({"combo": "enter", "_expected_recipient": expected_rec}, token)
+        # Only press Enter when current focused element is actually editable or identical to expected_rec (never blindly Enter on a random ListItem!)
+        cur2_meta = cur_rec2.get("uia_meta") or {}
+        if cur_rec2.get("uia_id") != expected_rec.get("uia_id") and not (
+            isinstance(cur2_meta, dict) and (cur2_meta.get("editable") or cur2_meta.get("control_type") in ("ControlType.Edit", "ControlType.ComboBox", "ControlType.Document"))
+        ):
+            return ToolResult(
+                False,
+                "typed_not_submitted",
+                verified=False,
+                side_effect=True,
+                outcome_unknown=False,
+                data={"typed": True, "submitted": False, "reason": "focus_on_non_editable_popup", "recipient_before": expected_rec, "recipient_after": cur_rec2, "atomic_actions": atomic_actions, "atomic_actions_count": len(atomic_actions), "stage": "before_enter"},
+                error="输入后焦点落在非编辑弹窗控件上，已保留输入且取消盲回车",
+            )
+        e_res = _h_hotkey({"combo": "enter", "_expected_recipient": cur_rec2}, token)
         atomic_actions.append("press_key")
         return ToolResult(
             e_res.ok,
@@ -2072,17 +2231,68 @@ def build_default_tool_registry(
 
         clicked_hwnd = int((c_res.data or {}).get("hwnd") or 0)
         check(token)
+        # Bounded post-click focus convergence polling (60ms..260ms): allows Chromium/SPA inputs
+        # to finish mounting their internal Edit or redirecting NTP fakebox -> Omnibox before locking!
         token.wait(0.06)
         check(token)
         clicked_rec = _capture_input_recipient(uia)
+        conv_deadline = time.perf_counter() + 0.20
+        prev_uid = str(clicked_rec.get("uia_id") or "")
+        cur_fg_init = int(clicked_rec.get("fg_hwnd") or 0)
+        # Only poll for post-click focus convergence when STILL in the clicked window AND UIA focus hasn't settled yet!
+        should_poll_conv = (
+            (not clicked_hwnd or not cur_fg_init or cur_fg_init == clicked_hwnd)
+            and (bool(prev_uid) or independent_pointer)
+        )
+        while should_poll_conv and time.perf_counter() < conv_deadline:
+            cm_meta = clicked_rec.get("uia_meta") or {}
+            cur_fg_loop = int(clicked_rec.get("fg_hwnd") or 0)
+            if clicked_hwnd and cur_fg_loop and cur_fg_loop != clicked_hwnd:
+                break
+            is_settled_edit = (
+                bool(prev_uid)
+                and (not clicked_hwnd or cur_fg_loop == clicked_hwnd)
+                and isinstance(cm_meta, dict)
+                and not cm_meta.get("is_password")
+                and (cm_meta.get("editable") or cm_meta.get("control_type") in ("ControlType.Edit", "ControlType.ComboBox"))
+            )
+            if is_settled_edit:
+                break
+            token.wait(0.035)
+            check(token)
+            nxt_rec = _capture_input_recipient(uia)
+            nxt_uid = str(nxt_rec.get("uia_id") or "")
+            clicked_rec = nxt_rec
+            if nxt_uid and nxt_uid == prev_uid and (not clicked_hwnd or int(nxt_rec.get("fg_hwnd") or 0) == clicked_hwnd):
+                break
+            if not nxt_uid and not prev_uid:
+                break
+            prev_uid = nxt_uid
+
         now_fg = int(clicked_rec.get("fg_hwnd") or 0)
         if independent_pointer:
             # A posted click can be ignored. Do not type into the previously focused field.
             meta = clicked_rec.get("uia_meta") or {}
             rect = meta.get("bounds")
+            in_clicked_box = (
+                isinstance(rect, (tuple, list)) and len(rect) == 4
+                and rect[0] - 12 <= x <= rect[2] + 12 and rect[1] - 12 <= y <= rect[3] + 12
+            )
+            # Also allow verified same-window top search/address bar convergence after clicking a browser search entry
+            is_same_win_top_searchbar = (
+                not in_clicked_box
+                and clicked_hwnd > 0
+                and clicked_hwnd == now_fg
+                and isinstance(rect, (tuple, list)) and len(rect) == 4
+                and meta.get("control_type") in ("ControlType.Edit", "ControlType.ComboBox")
+                and (rect[2] - rect[0]) >= 180
+                and (rect[3] - rect[1]) <= 90
+                and rect[1] <= 240
+                and meta.get("editable")
+                and str(meta.get("class_name") or "").lower().find("omnibox") >= 0
+            )
             if not (clicked_hwnd and clicked_hwnd == now_fg and clicked_rec.get("uia_id")
-                    and isinstance(rect, (tuple, list)) and len(rect) == 4
-                    and rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+                    and (in_clicked_box or is_same_win_top_searchbar)
                     and not meta.get("is_password")
                     and (meta.get("editable") or meta.get("control_type") in (
                         "ControlType.Edit", "ControlType.ComboBox", "ControlType.Group", "ControlType.Pane", "ControlType.Document"))):

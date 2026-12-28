@@ -75,8 +75,11 @@ class SingleInstanceGuard:
 
     def __init__(self, profile_name: str = "default", desktop_mutex_namespace: str = "global_desktop_v1") -> None:
         self.profile_name = profile_name
-        digest = hashlib.sha256(desktop_mutex_namespace.encode("utf-8")).hexdigest()[:16]
-        self.mutex_name = f"Local\\LivePilotDesktopControlMutex_{digest}"
+        if desktop_mutex_namespace == "global_desktop_v1":
+            self.mutex_name = "Local\\LivePilot_DesktopControl_v1"
+        else:
+            digest = hashlib.sha256(desktop_mutex_namespace.encode("utf-8")).hexdigest()[:16]
+            self.mutex_name = f"Local\\LivePilotDesktopControlMutex_{digest}"
         self._handle: Optional[int] = None
 
     def acquire(self) -> None:

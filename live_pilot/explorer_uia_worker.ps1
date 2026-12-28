@@ -242,11 +242,23 @@ while ($true) {
                         $fBounds = @([int][math]::Round($r.Left), [int][math]::Round($r.Top), [int][math]::Round($r.Right), [int][math]::Round($r.Bottom))
                     }
                 } catch {}
+                $fHasTp = $false
+                $fValLen = -1
                 try {
                     $vpCheck = $null
                     if ($foc.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpCheck)) {
                         $fHasVp = $true
                         try { $fRo = [bool]$vpCheck.Current.IsReadOnly } catch {}
+                        try { $fValLen = ([string]$vpCheck.Current.Value).Length } catch {}
+                    }
+                } catch {}
+                try {
+                    $tpCheck = $null
+                    if ($foc.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tpCheck)) {
+                        $fHasTp = $true
+                        if ($fValLen -lt 0) {
+                            try { $fValLen = ([string]$tpCheck.DocumentRange.GetText(512)).TrimEnd("`r", "`n").Length } catch {}
+                        }
                     }
                 } catch {}
                 try {
@@ -262,7 +274,7 @@ while ($true) {
                         } catch {}
                     }
                 } catch {}
-                $isEditable = ($fEn -and -not $fPw -and -not $fRo -and ($fCt -eq 'ControlType.Edit' -or $fCt -eq 'ControlType.Document' -or $fCt -eq 'ControlType.ComboBox') -and $fHasVp)
+                $isEditable = ($fEn -and -not $fPw -and -not $fRo -and (($fCt -eq 'ControlType.Edit') -or (($fCt -eq 'ControlType.Document' -or $fCt -eq 'ControlType.ComboBox') -and ($fHasVp -or $fHasTp))))
                 $stableId = if ($fRt) { "pid:$fPid|hwnd:$fHwnd|rt:$fRt|ct:$fCt|aid:$fAid" } else { "pid:$fPid|hwnd:$fHwnd|ct:$fCt|aid:$fAid|cls:$fCls" }
                 $out = [ordered]@{
                     ok = $true
@@ -277,6 +289,8 @@ while ($true) {
                     is_offscreen = $fOff
                     is_readonly = $fRo
                     has_value_pattern = $fHasVp
+                    has_text_pattern = $fHasTp
+                    value_len = $fValLen
                     editable = $isEditable
                     bounds = $fBounds
                     parent_control_type = $pCt
@@ -385,29 +399,86 @@ while ($true) {
                 $out = [ordered]@{ ok = $false; status = 'outcome_unknown'; outcome_unknown = $true; error = 'uia_set_value_failed'; detail = $_.Exception.Message; identity = $curId }
                 [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue
             }
+            $tpObj = $null
+            $hasTpRead = $false
+            try { $hasTpRead = $foc.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tpObj) } catch {}
             $actualVal = ''
             $readErr = $false
             $verified = $false
+            $matchKind = 'value_corrupted_or_unreadable'
+            $hasAutoSuffix = $false
+            $readChannel = 'value_pattern'
+            $normTarget = ([regex]::Replace(($targetVal -replace '[\u200B-\u200F\uFEFF]', '').Trim(), '\s+', ' '))
+            $normTargetUrl = (($normTarget.ToLowerInvariant() -replace '^https?://', '').TrimEnd('/'))
             # Chromium/Electron updates its UIA value cache asynchronously over renderer IPC;
-            # poll up to 160ms in short steps until readback matches (never re-writes!).
-            for ($poll = 0; $poll -lt 8; $poll++) {
+            # poll up to 200ms in short steps across ValuePattern + TextPattern (never re-writes!).
+            for ($poll = 0; $poll -lt 10; $poll++) {
                 try {
                     $actualVal = [string]$vp.Current.Value
                     $readErr = $false
-                    if ($actualVal -ceq $targetVal) {
-                        $verified = $true
-                        break
-                    }
+                    $readChannel = 'value_pattern'
                 } catch {
                     $readErr = $true
                 }
+                if (($readErr -or ($actualVal.Length -eq 0 -and $targetVal.Length -gt 0)) -and $hasTpRead -and $null -ne $tpObj) {
+                    try {
+                        $tpText = [string]$tpObj.DocumentRange.GetText([Math]::Max(512, $targetVal.Length + 128))
+                        $tpClean = $tpText.TrimEnd("`r", "`n")
+                        if ($readErr -or $tpClean.Length -gt 0) {
+                            $actualVal = $tpClean
+                            $readErr = $false
+                            $readChannel = 'text_pattern'
+                        }
+                    } catch {}
+                }
+                if (-not $readErr) {
+                    if ($actualVal -ceq $targetVal) {
+                        $verified = $true
+                        $matchKind = 'exact_verified'
+                        break
+                    }
+                    $normAct = ([regex]::Replace(($actualVal -replace '[\u200B-\u200F\uFEFF]', '').Trim(), '\s+', ' '))
+                    if ($normTarget.Length -gt 0 -and $normAct -ceq $normTarget) {
+                        $verified = $true
+                        $matchKind = 'normalized_verified'
+                        break
+                    }
+                    if ($normTarget.Length -gt 0 -and ($normTarget.Contains('.') -or $normTarget.Contains('://'))) {
+                        $normActUrl = (($normAct.ToLowerInvariant() -replace '^https?://', '').TrimEnd('/'))
+                        if ($normActUrl -ceq $normTargetUrl) {
+                            $verified = $true
+                            $matchKind = 'normalized_verified'
+                            break
+                        }
+                    }
+                    if ($normTarget.Length -gt 0 -and $normAct.Length -gt $normTarget.Length -and $normAct.ToLowerInvariant().StartsWith($normTarget.ToLowerInvariant())) {
+                        $verified = $true
+                        $matchKind = 'autocomplete_verified'
+                        $hasAutoSuffix = $true
+                        break
+                    }
+                }
                 Start-Sleep -Milliseconds 20
+            }
+            if (-not $verified) {
+                if (-not $readErr -and ($actualVal -ceq $existing)) {
+                    $matchKind = 'no_op_unchanged'
+                } else {
+                    $matchKind = 'value_corrupted_or_unreadable'
+                }
             }
             # Check focus IMMEDIATELY after SetValue so JS-driven focus drift (e.g. input -> B.focus()) is caught cleanly!
             $focAfter = [System.Windows.Automation.AutomationElement]::FocusedElement
             $afterId = ''
             $afterAid = ''
             $afterRt = ''
+            $afterCt = ''
+            $afterCls = ''
+            $afterPid = 0
+            $afterHwnd = 0
+            $afterPw = $false
+            $afterParentRt = ''
+            $afterBounds = $null
             if ($null -ne $focAfter) {
                 $pa=0; $ha=0; $ra=''; $ca=''; $aa=''; $cla=''
                 try { $pa = [int]$focAfter.Current.ProcessId } catch {}
@@ -416,23 +487,51 @@ while ($true) {
                 try { $ca = [string]$focAfter.Current.ControlType.ProgrammaticName } catch {}
                 try { $aa = [string]$focAfter.Current.AutomationId } catch {}
                 try { $cla = [string]$focAfter.Current.ClassName } catch {}
+                try { $afterPw = [bool]$focAfter.Current.IsPassword } catch {}
+                try {
+                    $abr = $focAfter.Current.BoundingRectangle
+                    if (-not [double]::IsInfinity($abr.Left) -and -not [double]::IsNaN($abr.Left) -and $abr.Width -gt 0 -and $abr.Height -gt 0) {
+                        $afterBounds = @([int]$abr.Left, [int]$abr.Top, [int]($abr.Left + $abr.Width), [int]($abr.Top + $abr.Height))
+                    }
+                } catch {}
+                try {
+                    $wA = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+                    $parA = $wA.GetParent($focAfter)
+                    if ($null -ne $parA) {
+                        $prta = $parA.GetRuntimeId()
+                        if ($null -ne $prta -and $prta.Count -gt 0) { $afterParentRt = ($prta -join '.') }
+                    }
+                } catch {}
                 $afterId = if ($ra) { "pid:$pa|hwnd:$ha|rt:$ra|ct:$ca|aid:$aa" } else { "pid:$pa|hwnd:$ha|ct:$ca|aid:$aa|cls:$cla" }
-                $afterAid = $aa; $afterRt = $ra
+                $afterAid = $aa; $afterRt = $ra; $afterCt = $ca; $afterCls = $cla; $afterPid = $pa; $afterHwnd = $ha
             }
             $drifted = ($afterId -ne $curId)
+            $isNoOp = ($matchKind -eq 'no_op_unchanged')
+            $isUnknown = ($readErr -or (-not $verified -and -not $drifted -and -not $isNoOp))
             $out = [ordered]@{
                 ok = ($verified -and -not $drifted)
-                status = $(if ($drifted) { 'focus_changed' } elseif ($verified) { 'uia_verified' } else { 'uia_value_mismatch' })
+                status = $(if ($drifted) { 'focus_changed' } elseif ($verified) { 'uia_verified' } elseif ($isNoOp) { 'no_op_unchanged' } else { 'uia_value_mismatch' })
                 method = 'UIA.FocusedValuePattern'
                 verified = $verified
+                match_kind = $matchKind
+                has_autocomplete_suffix = $hasAutoSuffix
+                read_channel = $readChannel
                 focus_changed = $drifted
+                before_len = $existing.Length
                 actual_len = $actualVal.Length
                 expected_len = $targetVal.Length
                 identity = $curId
                 after_identity = $afterId
                 after_automation_id = $afterAid
                 after_runtime_id = $afterRt
-                outcome_unknown = ($readErr -or (-not $verified -and -not $drifted))
+                after_control_type = $afterCt
+                after_class_name = $afterCls
+                after_pid = $afterPid
+                after_hwnd = $afterHwnd
+                after_is_password = $afterPw
+                after_parent_runtime_id = $afterParentRt
+                after_bounds = $afterBounds
+                outcome_unknown = $isUnknown
             }
             [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 4 -Compress))
             [Console]::Out.Flush()

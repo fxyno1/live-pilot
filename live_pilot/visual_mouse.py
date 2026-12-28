@@ -303,7 +303,10 @@ class SkydiveVisualMouseDriver:
         exp_p = int(expected_pid or 0)
         if exp_h <= 0 and exp_p <= 0 and callable(self.get_expected_target):
             try:
-                eh, ep = self.get_expected_target()
+                try:
+                    eh, ep = self.get_expected_target(int(x), int(y))
+                except TypeError:
+                    eh, ep = self.get_expected_target()
                 exp_h, exp_p = int(eh or 0), int(ep or 0)
             except Exception:
                 exp_h, exp_p = 0, 0

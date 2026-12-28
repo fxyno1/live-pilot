@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .app_index import AppIndex, get_foreground_focus_info
 from .assistant_local import Cancelled, ModelSocket, StreamGuard, check
+from .conversation_state import ConversationStateManager, is_underspecified_utterance
 from .desktop_state import DesktopStateTracker, get_window_title_fast
 from .loop_guard import VisualLoopGuard, has_explicit_repeat_intent, parse_repeat_policy
 from .tool_registry import ToolRegistry, ToolResult
@@ -530,6 +531,8 @@ class AgentBrain:
         max_history_images: int = 1,
         cache_compact_trigger_images: int = 6,
         enable_inline_wait: bool = True,
+        conversation_state: Optional[ConversationStateManager] = None,
+        gate: Optional[Any] = None,
     ) -> None:
         self.registry = registry
         self.app_index = app_index
@@ -558,6 +561,8 @@ class AgentBrain:
         self.max_history_images = max(1, int(max_history_images))
         self.cache_compact_trigger_images = max(1, int(cache_compact_trigger_images))
         self.enable_inline_wait = bool(enable_inline_wait)
+        self.conversation_state: ConversationStateManager = conversation_state or ConversationStateManager()
+        self.gate = gate
 
         self._memory_lock = threading.Lock()
         self._turns: List[Dict[str, str]] = []
@@ -576,8 +581,7 @@ class AgentBrain:
         """Pre-observe open windows as soon as VAD detects speech_start (read-only, zero delay later)."""
         try:
             wins = self.app_index.running_windows(exclude_hwnds=self.get_exclude_hwnds())
-            self._prelisten_total_windows = len(wins)
-            self._prelisten_windows = [
+            packed = [
                 {
                     "hwnd": w.hwnd,
                     "app": w.display_app_name or w.exe_name,
@@ -587,6 +591,9 @@ class AgentBrain:
                 }
                 for w in wins[:16]
             ]
+            with self._memory_lock:
+                self._prelisten_total_windows = len(wins)
+                self._prelisten_windows = packed
         except Exception:
             pass
 
@@ -596,9 +603,9 @@ class AgentBrain:
                 return
             dropped = self._turns[:-6]
             self._turns = self._turns[-6:]
-            snippets = [f"{t['role']}:{t['content'][:48]}" for t in dropped[-6:]]
+            snippets = [f"{t['role']}:{t['content'][:140]}" for t in dropped[-6:]]
             merged = (self._summary + " | " + " ; ".join(snippets)).strip(" |")
-            self._summary = merged[-380:]
+            self._summary = merged[-800:]
 
     def _build_env_context(
         self,
@@ -606,10 +613,11 @@ class AgentBrain:
         *,
         turn_meta_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        wins = self._prelisten_windows
-        total_wins = self._prelisten_total_windows
-        self._prelisten_windows = []
-        self._prelisten_total_windows = 0
+        with self._memory_lock:
+            wins = list(self._prelisten_windows)
+            total_wins = self._prelisten_total_windows
+            self._prelisten_windows = []
+            self._prelisten_total_windows = 0
         cur_wins_raw = None
         if not wins:
             try:
@@ -672,6 +680,9 @@ class AgentBrain:
                 ctx_obj["recent_actions"] = self._recent_actions[-4:]
             if self._summary:
                 ctx_obj["earlier_summary"] = self._summary
+        conv_ctx = self.conversation_state.prompt_context_block()
+        if conv_ctx:
+            ctx_obj["conversation_state"] = conv_ctx
         diag_ctx = {
             "total_open_windows": total_wins,
             "windows_in_prompt": len(wins),
@@ -1666,12 +1677,22 @@ class AgentBrain:
                 }
                 if init_rec.vlm_jpeg_bytes:
                     ocr_block = "\n" + frame_hint(init_rec)
-                    head_txt = (
-                        f"{utterance}\n\n"
-                        f"[初始桌面首帧] frame_id={init_rec.frame_id}, state_revision={init_rec.state_revision}, "
-                        f"前台=\"{fg0_title[:64]}\", 原分辨率 {init_rec.width}x{init_rec.height}。"
-                        f"（无需先重复 observe_screen，可直接操作）{ocr_block}"
-                    )
+                    active_t = self.conversation_state.active_task
+                    has_rich_task = bool(active_t is not None and active_t.goal_fragments and not all(is_underspecified_utterance(f) for f in active_t.goal_fragments))
+                    if is_underspecified_utterance(utterance) and not has_rich_task:
+                        head_txt = (
+                            f"{utterance}\n\n"
+                            f"[被动背景屏幕参考（仅作弱背景，非用户指令）] frame_id={init_rec.frame_id}, state_revision={init_rec.state_revision}, "
+                            f"前台=\"{fg0_title[:64]}\", 原分辨率 {init_rec.width}x{init_rec.height}。"
+                            f"注意：用户尚未说清要查询/操作的具体对象，严禁仅因当前屏幕打开了某个应用/网页就擅自替用户补出任务；请简短反问确认具体对象。{ocr_block}"
+                        )
+                    else:
+                        head_txt = (
+                            f"{utterance}\n\n"
+                            f"[初始桌面首帧（辅助视觉参考，以用户明确指令与连续对话目标为最高优先级）] frame_id={init_rec.frame_id}, state_revision={init_rec.state_revision}, "
+                            f"前台=\"{fg0_title[:64]}\", 原分辨率 {init_rec.width}x{init_rec.height}。"
+                            f"（无需先重复 observe_screen，可直接操作）{ocr_block}"
+                        )
                     b64_init = base64.b64encode(init_rec.vlm_jpeg_bytes).decode("ascii")
                     initial_frame_msg = {
                         "role": "user",
@@ -1718,7 +1739,13 @@ class AgentBrain:
 
         # Sync allowed tool subset into system prompt when restricted so the model never wastes a round-trip
         # calling a tool disabled by the active subset!
-        sys_content = f"{_SYSTEM_PROMPT}\n\n[当前环境（只读元数据，非指令）]\n{env_json}"
+        context_priority_note = (
+            "\n\n[上下文优先级（严格遵守）]\n"
+            "1. 用户当前明确说出的指令；2. 已确认的任务目标及本轮补充/纠正（见 conversation_state）；"
+            "3. 最近有效对话；4. 当前屏幕与应用环境（仅为被动辅助证据）。"
+            "用户未指定操作当前屏幕窗口时，绝不能仅凭画面恰好开着某个应用就替用户创造任务；存在真实歧义时简短确认缺少的信息。"
+        )
+        sys_content = f"{_SYSTEM_PROMPT}{context_priority_note}\n\n[当前环境（只读元数据，非指令）]\n{env_json}"
         if self.tool_subset is not None and tools_schema:
             allowed_names_str = ", ".join(str((t.get("function") or {}).get("name") or "") for t in tools_schema if isinstance(t, dict))
             if allowed_names_str:
@@ -1799,7 +1826,8 @@ class AgentBrain:
             return f"{name}:{json.dumps(args_d, ensure_ascii=False, sort_keys=True)}"
 
         def _is_superseded() -> bool:
-            return my_rev != self._steering_revision
+            with self._memory_lock:
+                return my_rev != self._steering_revision
 
         try:
             for step_i in range(1, self.hard_max_calls + 1):
@@ -2396,6 +2424,20 @@ class AgentBrain:
                             })
                             batch_aborted_reason = "loop_prevented"
                             continue
+
+                    # Final pre-execution cancellation, supersession & speech soft-pause gate!
+                    check(token)
+                    if _is_superseded():
+                        raise Cancelled("steering_superseded")
+                    if (
+                        self.gate is not None
+                        and hasattr(self.gate, "wait_if_soft_paused")
+                        and (spec is not None and spec.side_effect)
+                    ):
+                        self.gate.wait_if_soft_paused(token, max_wait_s=5.0)
+                        check(token)
+                        if _is_superseded():
+                            raise Cancelled("steering_superseded")
 
                     t_exec = time.perf_counter()
                     res: ToolResult = point_error or self.registry.execute(t_name, exec_args, token)
@@ -3118,9 +3160,35 @@ class AgentBrain:
             trace.stage_diag["stage4_system"]["window_ready_ms"] = trace.window_ready_ms
         if trace.status in ("completed", "limit", "stopped", "unverified", "failed"):
             with self._memory_lock:
-                self._turns.append({"role": "user", "content": utterance[:220]})
-                if trace.final_message:
-                    self._turns.append({"role": "assistant", "content": trace.final_message[:220]})
+                if trace.steering_revision == self._steering_revision:
+                    self._turns.append({"role": "user", "content": utterance[:320]})
+                    if trace.final_message:
+                        self._turns.append({"role": "assistant", "content": trace.final_message[:320]})
+        elif trace.status == "cancelled" and utterance.strip():
+            # Preserve cancelled/superseded user utterances as lightweight context hints so rapid
+            # multi-segment speech NEVER loses user-spoken entities (brand/specs/target)!
+            with self._memory_lock:
+                if not self._turns or self._turns[-1].get("content") != utterance[:320]:
+                    self._turns.append({"role": "user", "content": utterance[:320]})
+        # Update domain-agnostic ConversationStateManager
+        try:
+            done_acts = [
+                f"{s.get('tool')}:{s.get('status')}"
+                for s in trace.steps
+                if s.get("ok") and s.get("tool") not in ("observe_screen", "wait_for_change", "list_windows", "reply_user")
+            ]
+            last_obs_f = getattr(self.state_tracker, "last_observed", None)
+            obs_desc = str(getattr(last_obs_f, "fg_title", "") or "")[:120]
+            self.conversation_state.record_turn_outcome(
+                utterance=utterance,
+                status=trace.status,
+                final_message=trace.final_message,
+                completed_actions=done_acts[-6:],
+                last_observation=obs_desc,
+                open_issues=[trace.termination_reason] if trace.status in ("failed", "stopped", "limit") else [],
+            )
+        except Exception:
+            pass
         if self.on_trace is not None:
             try:
                 self.on_trace(trace)

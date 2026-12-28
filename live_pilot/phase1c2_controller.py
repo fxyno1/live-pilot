@@ -88,9 +88,9 @@ def find_unique_hwnd_for_pid(pid: int, title_substr: str = "PilotTest") -> Tuple
 
 
 class NamedDesktopMutex:
-    """Windows named mutex preventing two Phase 1C-2 instances from operating the desktop concurrently."""
+    """Windows named mutex preventing two desktop-control instances from operating concurrently."""
 
-    def __init__(self, name: str = "Local\\LivePilot_Phase1C2_DesktopMutex") -> None:
+    def __init__(self, name: str = "Local\\LivePilot_DesktopControl_v1") -> None:
         self.name = name
         self._handle: Any = None
         self.acquired = False
@@ -98,9 +98,11 @@ class NamedDesktopMutex:
     def acquire(self) -> Tuple[bool, str]:
         if _kernel32 is None:
             return False, "kernel32_unavailable"
+        _kernel32.SetLastError.argtypes = [ctypes.wintypes.DWORD]
         _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
         _kernel32.CreateMutexW.restype = ctypes.c_void_p
         _kernel32.GetLastError.restype = ctypes.wintypes.DWORD
+        _kernel32.SetLastError(0)
         h = _kernel32.CreateMutexW(None, False, self.name)
         if not h:
             return False, "create_mutex_failed"

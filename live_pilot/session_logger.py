@@ -90,12 +90,15 @@ class SessionLogger:
         max_file_bytes: int = 50 * 1024 * 1024,
         retention_days: int = 30,
         enabled: bool = True,
+        instance_mode: str = "desktop",
     ) -> None:
         self.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self.max_file_bytes = int(max_file_bytes)
         self.retention_days = int(retention_days)
         self.enabled = bool(enabled)
+        self.instance_mode = str(instance_mode or "desktop")
+        self.pid = os.getpid()
         self._lock = threading.Lock()
         self._current_turn_id: str = ""
         self._pruned_once = False
@@ -162,6 +165,8 @@ class SessionLogger:
         record: Dict[str, Any] = {
             "ts": now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}",
             "session_id": self.session_id,
+            "pid": self.pid,
+            "instance_mode": self.instance_mode,
             "event": str(event),
         }
         tid = turn_id if turn_id is not None else self._current_turn_id

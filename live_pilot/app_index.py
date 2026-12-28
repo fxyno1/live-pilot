@@ -58,7 +58,8 @@ _PHONETIC_STOPWORDS = frozenset({
 
 
 def norm_key(name: str) -> str:
-    s = unicodedata.normalize("NFKC", name or "").casefold()
+    raw = "".join(ch for ch in str(name or "") if unicodedata.category(ch) != "Cf")
+    s = unicodedata.normalize("NFKC", raw).casefold()
     return re.sub(r"[\s·._:/\\-]+", "", s)
 
 

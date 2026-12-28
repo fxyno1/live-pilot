@@ -303,6 +303,58 @@ def get_virtual_screen_rect() -> Optional[Tuple[int, int, int, int]]:
     return None
 
 
+def capture_visible_windows_z(
+    *,
+    exclude_hwnds: Sequence[int] = (),
+    exclude_pid: int = 0,
+    limit: int = 48,
+) -> List[Tuple[int, int, Tuple[int, int, int, int]]]:
+    """Capture top-to-bottom visible non-iconic non-click-through windows `[(hwnd, pid, (l,t,r,b)), ...]`."""
+    if _user32 is None:
+        return []
+    excl_h = {int(h) for h in (exclude_hwnds or ()) if int(h or 0) > 0}
+    excl_p = int(exclude_pid or 0)
+    out: List[Tuple[int, int, Tuple[int, int, int, int]]] = []
+    try:
+        from ctypes import wintypes
+        _GWL_EXSTYLE = -20
+        _WS_EX_TRANSPARENT = 0x00000020
+        _WS_EX_TOOLWINDOW = 0x00000080
+        _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lp):
+            if len(out) >= limit:
+                return False
+            h = int(hwnd or 0)
+            if not h or h in excl_h:
+                return True
+            if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
+                return True
+            ex = int(_user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) or 0)
+            if ex & _WS_EX_TRANSPARENT:
+                return True
+            pid_v = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_v))
+            p = int(pid_v.value)
+            if not p or (excl_p > 0 and p == excl_p):
+                return True
+            rc = wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                return True
+            if rc.right <= rc.left or rc.bottom <= rc.top:
+                return True
+            # Skip tiny invisible tool windows (<= 2px)
+            if (ex & _WS_EX_TOOLWINDOW) and (rc.right - rc.left) < 40 and (rc.bottom - rc.top) < 40:
+                return True
+            out.append((h, p, (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))))
+            return True
+
+        _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+    except Exception:
+        return []
+    return out
+
+
 @dataclass
 class CachedFrameRecord:
     frame_id: int
@@ -330,6 +382,28 @@ class CachedFrameRecord:
     ocr_lines: Optional[List[str]] = None
     ocr_source_frame_id: int = 0
     source: str = "observe_screen"  # "observe_screen" | "initial_frame" | "post_action" | "input_nack" | "wait_for_change"
+    visible_windows_z: Optional[List[Tuple[int, int, Tuple[int, int, int, int]]]] = None
+
+    def expected_window_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        exclude_hwnds: Sequence[int] = (),
+        exclude_pid: int = 0,
+    ) -> Tuple[int, int]:
+        """Return `(hwnd, pid)` of the top-most visible non-Pilot window at `(x, y)` at capture time."""
+        excl_h = {int(h) for h in (exclude_hwnds or ()) if int(h or 0) > 0}
+        excl_p = int(exclude_pid or 0)
+        for h, p, rect in (self.visible_windows_z or ()):
+            if h in excl_h or (excl_p > 0 and p == excl_p):
+                continue
+            if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+                return (int(h), int(p))
+        if self.fg_hwnd > 0 and self.fg_hwnd not in excl_h and (excl_p <= 0 or self.fg_pid != excl_p):
+            if self.fg_rect is None or (self.fg_rect[0] <= x < self.fg_rect[2] and self.fg_rect[1] <= y < self.fg_rect[3]):
+                return (int(self.fg_hwnd), int(self.fg_pid or 0))
+        return (0, 0)
 
 
 class DesktopStateTracker:
@@ -603,6 +677,8 @@ class DesktopStateTracker:
         fg_rect, fg_dpi = get_window_rect_and_dpi(int(fg_hwnd))
         eff_fg_pid = int(fg_pid) if int(fg_pid or 0) > 0 else get_window_pid_fast(int(fg_hwnd))
         cap_screen_rect = get_virtual_screen_rect()
+        import os as _os
+        vis_z = capture_visible_windows_z(exclude_pid=_os.getpid())
         patches = (
             _extract_bbox_patches(img, elements, origin_x=ox, origin_y=oy)
             if (include_ocr and ocr_ok and not cache_hit)
@@ -633,6 +709,7 @@ class DesktopStateTracker:
             ocr_lines=lines_txt if (include_ocr and ocr_ok) else None,
             ocr_source_frame_id=ocr_source_fid,
             source=source,
+            visible_windows_z=vis_z,
         )
         with self._lock:
             self._last_observed = rec
