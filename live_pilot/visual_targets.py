@@ -107,6 +107,57 @@ def annotate_click_crosshair_jpeg(
         return vlm_jpeg_bytes, None
 
 
+def overlay_coordinate_grid_jpeg(
+    vlm_jpeg_bytes: bytes,
+    *,
+    step: int = 100,
+    quality: int = 86,
+) -> bytes:
+    """Draw a subtle translucent 0..1000 coordinate ruler grid on an in-memory copy of `vlm_jpeg_bytes`.
+
+    Used ONLY on temporary copies sent to `locate_icon` so VLMs can read precise normalized
+    coordinates on wide/high-DPI screens without lateral drift. Never mutates source bytes,
+    cached frames, or OCR inputs.
+    """
+    if not vlm_jpeg_bytes:
+        return vlm_jpeg_bytes
+    try:
+        with Image.open(io.BytesIO(vlm_jpeg_bytes)) as src:
+            base = src.convert("RGBA")
+        tw, th = base.size
+        if tw < 200 or th < 120:
+            return vlm_jpeg_bytes
+        overlay = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        grid_step = max(50, min(250, int(step)))
+        # Adapt step on smaller thumbnails so numeric labels never collide into a solid bar
+        if tw < 420 or th < 240:
+            grid_step = max(grid_step, 200)
+        line_col = (14, 165, 233, 64)
+        tick_col = (14, 165, 233, 160)
+        bg_pill = (15, 23, 42, 130)
+        txt_col = (248, 250, 252, 225)
+        for v in range(grid_step, 1000, grid_step):
+            gx = max(0, min(tw - 1, int(round(v * tw / 1000.0))))
+            gy = max(0, min(th - 1, int(round(v * th / 1000.0))))
+            draw.line((gx, 0, gx, th - 1), fill=line_col, width=1)
+            draw.line((0, gy, tw - 1, gy), fill=line_col, width=1)
+            lbl = str(v)
+            # Compact top X ticks + left Y ticks; hairline-only on bottom/right edges so taskbar & bottom corner icons stay clear
+            draw.rectangle((max(0, gx - 10), 0, min(tw - 1, gx + 12), 11), fill=bg_pill)
+            draw.text((max(1, gx - 8), 1), lbl, fill=txt_col)
+            draw.line((gx, max(0, th - 5), gx, th - 1), fill=tick_col, width=2)
+            draw.rectangle((0, max(0, gy - 5), 21, min(th - 1, gy + 6)), fill=bg_pill)
+            draw.text((2, max(0, gy - 4)), lbl, fill=txt_col)
+            draw.line((max(0, tw - 5), gy, tw - 1, gy), fill=tick_col, width=2)
+        merged = Image.alpha_composite(base, overlay).convert("RGB")
+        buf = io.BytesIO()
+        merged.save(buf, format="JPEG", quality=int(quality), optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return vlm_jpeg_bytes
+
+
 def image_size(record):
     if record is None:
         return None

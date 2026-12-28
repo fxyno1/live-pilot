@@ -351,7 +351,7 @@ class DesktopStateTracker:
         self._hit_test_class_fn = hit_test_class_fn
 
         self._lock = threading.Lock()
-        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="lp-obs")
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="lp-obs")
         self._frame_seq = 0
         self._state_rev = 0
         self._cmd_seq = 0
@@ -359,6 +359,7 @@ class DesktopStateTracker:
         self._ocr_source: Optional[CachedFrameRecord] = None  # ONLY updated on REAL successful OCR!
         self._confirmed_commands: List[str] = []
         self._last_rtt_ms: float = 0.0
+        self._dirty_monotonic_ms: float = 0.0
 
     @property
     def frame_id(self) -> int:
@@ -379,6 +380,18 @@ class DesktopStateTracker:
     def ocr_source(self) -> Optional[CachedFrameRecord]:
         with self._lock:
             return self._ocr_source
+
+    @property
+    def last_dirty_monotonic_ms(self) -> float:
+        with self._lock:
+            return self._dirty_monotonic_ms
+
+    def mark_screen_dirty(self) -> None:
+        """Record that a visual side-effect occurred so cached frame reuse skips pre-action frames."""
+        now_ms = time.monotonic() * 1000.0
+        with self._lock:
+            if now_ms > self._dirty_monotonic_ms:
+                self._dirty_monotonic_ms = now_ms
 
     def next_command_id(self) -> str:
         with self._lock:

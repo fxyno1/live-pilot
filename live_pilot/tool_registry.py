@@ -394,17 +394,19 @@ def build_default_tool_registry(
 
     def _h_capture_region(args: Dict[str, Any], token: Any) -> ToolResult:
         frame = screen_agent.capture_fn()
-        x0 = max(0, min(frame.width - 1, int(args["x0"])))
-        y0 = max(0, min(frame.height - 1, int(args["y0"])))
-        x1 = max(x0 + 1, min(frame.width, int(args["x1"])))
-        y1 = max(y0 + 1, min(frame.height, int(args["y1"])))
+        ox = int(getattr(frame, "origin_x", 0) or 0)
+        oy = int(getattr(frame, "origin_y", 0) or 0)
+        x0 = max(0, min(frame.width - 1, int(args["x0"]) - ox))
+        y0 = max(0, min(frame.height - 1, int(args["y0"]) - oy))
+        x1 = max(x0 + 1, min(frame.width, int(args["x1"]) - ox))
+        y1 = max(y0 + 1, min(frame.height, int(args["y1"]) - oy))
         crop = frame.image.crop((x0, y0, x1, y1))
         import io
         buf = io.BytesIO()
         crop.save(buf, format="JPEG", quality=85)
         ocr_res = grounder.ocr.recognize(buf.getvalue())
         texts = [str(ln.get("text") or "").strip() for ln in (ocr_res.get("lines") or [])[:30] if str(ln.get("text") or "").strip()]
-        return ToolResult(True, "captured", verified=True, data={"rect": [x0, y0, x1, y1], "texts": texts})
+        return ToolResult(True, "captured", verified=True, data={"rect": [x0 + ox, y0 + oy, x1 + ox, y1 + oy], "texts": texts})
 
     def _h_get_active_window(_args: Dict[str, Any], _token: Any) -> ToolResult:
         import ctypes
@@ -513,17 +515,126 @@ def build_default_tool_registry(
         )
 
     def _h_locate_icon(args: Dict[str, Any], token: Any) -> ToolResult:
-        desc = str(args["description"])
+        desc = str(args["description"]).strip()
         on_status("正在看屏定位")
-        fr = screen_agent.capture_fn()
+        cached = getattr(state_tracker, "last_observed", None)
+        now_ms = time.monotonic() * 1000.0
+        cap_ms = float(getattr(cached, "captured_monotonic_ms", 0.0) or 0.0) if cached is not None else 0.0
+        dirty_ms = float(getattr(state_tracker, "last_dirty_monotonic_ms", 0.0) or 0.0)
+        fg_match_ok = True
+        if cached is not None and int(getattr(cached, "fg_hwnd", 0) or 0) > 0:
+            fg_cur = get_foreground_focus_info()
+            cur_fg_h = int(fg_cur.get("fg_hwnd") or 0)
+            excl_set = {int(h) for h in (exclude_hwnds_getter() or ()) if int(h or 0) > 0}
+            if cur_fg_h > 0 and cur_fg_h not in excl_set:
+                if cur_fg_h != int(cached.fg_hwnd):
+                    fg_match_ok = False
+                elif cached.fg_title:
+                    from .desktop_state import get_window_title_fast
+                    cur_t = get_window_title_fast(cur_fg_h)
+                    if cur_t and cur_t != cached.fg_title:
+                        fg_match_ok = False
+        reuse_cached = (
+            cached is not None
+            and fg_match_ok
+            and bool(getattr(cached, "vlm_jpeg_bytes", b""))
+            and int(getattr(cached, "width", 0) or 0) > 0
+            and int(getattr(cached, "height", 0) or 0) > 0
+            and getattr(cached, "state_revision", -1) == getattr(state_tracker, "state_revision", -2)
+            and cap_ms > dirty_ms
+            and 0.0 <= (now_ms - cap_ms) <= 1500.0
+        )
+
+        def _clamp_image_xy(px_v: int, py_v: int, ox_v: int, oy_v: int, fw_v: int, fh_v: int, vsz: Any) -> Optional[List[int]]:
+            if not (isinstance(vsz, (tuple, list)) and len(vsz) == 2 and int(vsz[0]) > 0 and int(vsz[1]) > 0 and fw_v > 0 and fh_v > 0):
+                return None
+            tw_v, th_v = int(vsz[0]), int(vsz[1])
+            ix_v = max(0, min(tw_v - 1, int(round((px_v - ox_v) * float(tw_v) / float(fw_v)))))
+            iy_v = max(0, min(th_v - 1, int(round((py_v - oy_v) * float(th_v) / float(fh_v)))))
+            return [ix_v, iy_v]
+
+        if reuse_cached:
+            ox = int(cached.origin_x)
+            oy = int(cached.origin_y)
+            fw = int(cached.width)
+            fh = int(cached.height)
+            vlm_jpg = cached.vlm_jpeg_bytes
+            fid = int(cached.frame_id)
+            srev = int(cached.state_revision)
+            vlm_sz = getattr(cached, "vlm_size", None)
+            # Zero-latency exact OCR short-circuit when the description uniquely matches a visible OCR label!
+            ocr_els = getattr(cached, "ocr_elements", None) or []
+            norm_desc = "".join(desc.casefold().split())
+            if 1 <= len(norm_desc) <= 18 and ocr_els:
+                exact_hits = [
+                    e for e in ocr_els
+                    if isinstance(e, dict) and e.get("xy") and "".join(str(e.get("text") or "").casefold().split()) == norm_desc
+                ]
+                if len(exact_hits) == 1:
+                    hit = exact_hits[0]
+                    px = max(ox, min(ox + fw - 1, int(hit["xy"][0])))
+                    py = max(oy, min(oy + fh - 1, int(hit["xy"][1])))
+                    raw_bb = hit.get("bbox")
+                    bbox = [int(v) for v in raw_bb] if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4 else [
+                        max(ox, px - 32), max(oy, py - 24), min(ox + fw, px + 32), min(oy + fh, py + 24),
+                    ]
+                    screen_agent.on_boxes([ScreenMatch(desc, tuple(bbox), (px, py), "cached_ocr")], False)
+                    screen_agent.on_point(px, py, "hover", desc, tuple(bbox))
+                    ocr_data: Dict[str, Any] = {
+                        "xy": [px, py],
+                        "bbox": bbox,
+                        "source": "cached_ocr",
+                        "frame_id": fid,
+                        "state_revision": srev,
+                        "reused_frame": True,
+                    }
+                    ixy = _clamp_image_xy(px, py, ox, oy, fw, fh, vlm_sz)
+                    if ixy is not None:
+                        ocr_data["image_xy"] = ixy
+                    return ToolResult(True, "located", verified=True, data=ocr_data)
+        else:
+            fr = screen_agent.capture_fn()
+            ox = int(getattr(fr, "origin_x", 0) or 0)
+            oy = int(getattr(fr, "origin_y", 0) or 0)
+            fw = int(getattr(fr, "width", 0) or 0)
+            fh = int(getattr(fr, "height", 0) or 0)
+            vlm_jpg = fr.get_vlm_jpeg(max_edge=960)
+            fid = int(getattr(state_tracker, "frame_id", 0) or 0)
+            srev = int(getattr(state_tracker, "state_revision", 0) or 0)
+            vlm_sz = None
+            if vlm_jpg:
+                try:
+                    import io as _io
+                    from PIL import Image as _PILImage
+                    with _PILImage.open(_io.BytesIO(vlm_jpg)) as _im:
+                        vlm_sz = (int(_im.size[0]), int(_im.size[1]))
+                except Exception:
+                    vlm_sz = None
+
         try:
-            (nx, ny), src = _locate_icon_norm_xy(desc, fr.get_vlm_jpeg(max_edge=960), token)
-            px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
-            py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
-            bbox = [max(0, px - 32), max(0, py - 24), min(fr.width, px + 32), min(fr.height, py + 24)]
+            (nx, ny), src = _locate_icon_norm_xy(desc, vlm_jpg, token)
+            px = max(ox, min(ox + fw - 1, ox + int(round((nx / 1000.0) * fw))))
+            py = max(oy, min(oy + fh - 1, oy + int(round((ny / 1000.0) * fh))))
+            bbox = [
+                max(ox, px - 32),
+                max(oy, py - 24),
+                min(ox + fw, px + 32),
+                min(oy + fh, py + 24),
+            ]
             screen_agent.on_boxes([ScreenMatch(desc, tuple(bbox), (px, py), src)], False)
             screen_agent.on_point(px, py, "hover", desc, tuple(bbox))
-            return ToolResult(True, "located", verified=True, data={"xy": [px, py], "bbox": bbox, "source": src})
+            res_data: Dict[str, Any] = {
+                "xy": [px, py],
+                "bbox": bbox,
+                "source": src,
+                "frame_id": fid,
+                "state_revision": srev,
+                "reused_frame": reuse_cached,
+            }
+            ixy = _clamp_image_xy(px, py, ox, oy, fw, fh, vlm_sz)
+            if ixy is not None:
+                res_data["image_xy"] = ixy
+            return ToolResult(True, "located", verified=True, data=res_data)
         except Exception as err:
             if type(err).__name__ == "Cancelled":
                 raise
@@ -534,7 +645,7 @@ def build_default_tool_registry(
 
     def _h_wait_for_change(args: Dict[str, Any], token: Any) -> ToolResult:
         wait_ms = max(100, min(3500, int(args.get("timeout_ms") or 2000)))
-        poll_ms = max(100, min(500, int(args.get("poll_ms") or 200)))
+        poll_ms = max(60, min(500, int(args.get("poll_ms") or 100)))
         expected_text = str(args.get("expected_text") or "").strip()
         wait_title = bool(args.get("wait_for_title_change", False))
         region = args.get("region")
@@ -545,15 +656,18 @@ def build_default_tool_registry(
         def _cap_now():
             return capture_window_frame(hwnd) if hwnd else screen_agent.capture_fn()
 
-        def _crop_if_region(img: Any) -> Any:
+        def _crop_if_region(frame_obj: Any) -> Any:
+            img = getattr(frame_obj, "image", None)
             if img is None or not isinstance(region, (list, tuple)) or len(region) != 4:
                 return img
             try:
                 iw, ih = img.size
-                x0 = max(0, min(iw - 1, int(region[0])))
-                y0 = max(0, min(ih - 1, int(region[1])))
-                x1 = max(x0 + 1, min(iw, int(region[2])))
-                y1 = max(y0 + 1, min(ih, int(region[3])))
+                ox = int(getattr(frame_obj, "origin_x", 0) or 0)
+                oy = int(getattr(frame_obj, "origin_y", 0) or 0)
+                x0 = max(0, min(iw - 1, int(region[0]) - ox))
+                y0 = max(0, min(ih - 1, int(region[1]) - oy))
+                x1 = max(x0 + 1, min(iw, int(region[2]) - ox))
+                y1 = max(y0 + 1, min(ih, int(region[3]) - oy))
                 return img.crop((x0, y0, x1, y1))
             except Exception:
                 return img
@@ -563,7 +677,7 @@ def build_default_tool_registry(
         f0 = _cap_now()
         if f0 is None or getattr(f0, "image", None) is None:
             return ToolResult(False, "capture_failed", error="无法获取基线画面")
-        g0 = _image_to_grid_gray(_crop_if_region(getattr(f0, "image", None)))
+        g0 = _image_to_grid_gray(_crop_if_region(f0))
         fg0 = get_foreground_focus_info()
         title0 = get_window_title_fast(int(fg0.get("fg_hwnd") or 0))
         deadline = t_start + wait_ms / 1000.0
@@ -606,7 +720,7 @@ def build_default_tool_registry(
             if f1 is None or getattr(f1, "image", None) is None:
                 return ToolResult(False, "capture_failed", error="无法获取等待后的画面")
             last_frame = f1
-            g1 = _image_to_grid_gray(_crop_if_region(getattr(f1, "image", None)))
+            g1 = _image_to_grid_gray(_crop_if_region(f1))
             global_diff, max_tile_diff, changed_tiles = compute_grid_diff(g0, g1)
             # Filter out tiny blinking-cursor noise (<0.5% global and <=2 tiles)
             meaningful_visual = (global_diff >= 0.005) or (changed_tiles >= 3) or (max_tile_diff >= 0.08)
@@ -632,8 +746,8 @@ def build_default_tool_registry(
             else:
                 if global_diff < 0.003 and changed_tiles == 0:
                     flat_ticks += 1
-                    # Early exit when page is completely static for ~1.4s (already settled before wait began)
-                    if (time.perf_counter() - t_start) >= 1.4 and flat_ticks >= 4:
+                    # Early exit when page is completely static for ~0.9s (already settled before wait began)
+                    if (time.perf_counter() - t_start) >= 0.9 and flat_ticks >= 5:
                         matched_status = "settled_unchanged"
                         break
                 else:
@@ -647,9 +761,10 @@ def build_default_tool_registry(
             mid_transition_frame = last_frame
             mid_transition_grid = g1
             quiet = 0
+            settle_step = 0.08 if wait_ms >= 250 else 0.12
             settle_until = min(deadline, time.perf_counter() + 1.65)
-            while time.perf_counter() + 0.12 < settle_until:
-                token.wait(0.12)
+            while time.perf_counter() + settle_step < settle_until:
+                token.wait(settle_step)
                 check(token)
                 sample = _cap_now()
                 if sample is None:
@@ -662,7 +777,7 @@ def build_default_tool_registry(
                 last_frame, g1 = sample, g2
                 if quiet >= 2:
                     break
-            settled = (quiet >= 2) if time.perf_counter() - t_start >= 0.24 else None
+            settled = (quiet >= 2) if time.perf_counter() - t_start >= (2.0 * settle_step) else None
             global_diff, max_tile_diff, changed_tiles = compute_grid_diff(g0, g1)
 
         fg_end = get_foreground_focus_info()
@@ -1152,8 +1267,8 @@ def build_default_tool_registry(
             fr = screen_agent.capture_fn()
             try:
                 (nx, ny), _src = _locate_icon_norm_xy(target, fr.get_vlm_jpeg(max_edge=960), token)
-                px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
-                py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
+                px = max(fr.origin_x, min(fr.origin_x + fr.width - 1, fr.origin_x + int(round((nx / 1000.0) * fr.width))))
+                py = max(fr.origin_y, min(fr.origin_y + fr.height - 1, fr.origin_y + int(round((ny / 1000.0) * fr.height))))
                 return _run_visual_click_xy(px, py, button=btn, double=dbl, label=target, token=token)
             except Exception as exc:
                 if type(exc).__name__ == "Cancelled":
@@ -1248,9 +1363,14 @@ def build_default_tool_registry(
                 fr = screen_agent.capture_fn()
                 try:
                     (nx, ny), _src = _locate_icon_norm_xy(target, fr.get_vlm_jpeg(max_edge=960), token)
-                    px = fr.origin_x + int(round(nx * (fr.width - 1) / 1000.0))
-                    py = fr.origin_y + int(round(ny * (fr.height - 1) / 1000.0))
-                    bbox = (px - 56, py - 28, px + 56, py + 28)
+                    px = max(fr.origin_x, min(fr.origin_x + fr.width - 1, fr.origin_x + int(round((nx / 1000.0) * fr.width))))
+                    py = max(fr.origin_y, min(fr.origin_y + fr.height - 1, fr.origin_y + int(round((ny / 1000.0) * fr.height))))
+                    bbox = (
+                        max(fr.origin_x, px - 56),
+                        max(fr.origin_y, py - 28),
+                        min(fr.origin_x + fr.width, px + 56),
+                        min(fr.origin_y + fr.height, py + 28),
+                    )
                 except Exception as exc:
                     if type(exc).__name__ == "Cancelled":
                         raise

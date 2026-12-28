@@ -489,8 +489,14 @@ class AppIndex:
             out.append(w)
         return out
 
-    def search_running(self, query: str = "", *, exclude_hwnds: Iterable[int] = ()) -> List[AppCandidate]:
-        wins = self.running_windows(exclude_hwnds=exclude_hwnds)
+    def search_running(
+        self,
+        query: str = "",
+        *,
+        exclude_hwnds: Iterable[int] = (),
+        preloaded_windows: Optional[Sequence[WindowInfo]] = None,
+    ) -> List[AppCandidate]:
+        wins = list(preloaded_windows) if preloaded_windows is not None else self.running_windows(exclude_hwnds=exclude_hwnds)
         by_key: Dict[str, List[WindowInfo]] = {}
         for w in wins:
             k = (w.exe_name or w.display_app_name or w.title).lower()
@@ -539,10 +545,11 @@ class AppIndex:
         source_filter: str = "",
         limit: int = 10,
         exclude_hwnds: Iterable[int] = (),
+        preloaded_windows: Optional[Sequence[WindowInfo]] = None,
     ) -> List[AppCandidate]:
         """Unified search across running windows, Start Apps, Desktop/Start Menu shortcuts & Registry."""
         installed = self.get_installed()
-        wins = self.running_windows(exclude_hwnds=exclude_hwnds)
+        wins = list(preloaded_windows) if preloaded_windows is not None else self.running_windows(exclude_hwnds=exclude_hwnds)
         win_by_exe: Dict[str, List[WindowInfo]] = {}
         for w in wins:
             if w.exe_name:
@@ -685,7 +692,7 @@ class AppIndex:
         # Also include currently running apps that didn't match an installed entry
         if not source_filter:
             existing_exes = {c.exe_name.lower() for c in merged.values() if c.exe_name}
-            for rc in self.search_running(query, exclude_hwnds=exclude_hwnds):
+            for rc in self.search_running(query, exclude_hwnds=exclude_hwnds, preloaded_windows=wins):
                 dk = norm_key(_EDITION_SUFFIX_RE.sub("", rc.name)) or rc.exe_name.lower()
                 if dk not in merged and (not rc.exe_name or rc.exe_name.lower() not in existing_exes):
                     merged[dk] = rc
@@ -741,6 +748,7 @@ class AppIndex:
         *,
         exclude_hwnds: Iterable[int] = (),
         limit: int = 6,
+        preloaded_windows: Optional[Sequence[WindowInfo]] = None,
     ) -> List[AppCandidate]:
         """Surface installed/running apps that phonetically or lexically resemble tokens in `utterance`.
         Used ONLY as read-only context hints for the LLM — NEVER silently rewrites dictation!
@@ -784,13 +792,16 @@ class AppIndex:
         }
         seen_toks: set[str] = set()
         best: Dict[str, AppCandidate] = {}
+        shared_wins: Optional[List[WindowInfo]] = list(preloaded_windows) if preloaded_windows is not None else None
         for tok in tokens:
             nk = norm_key(tok)
             if not nk or nk in stop or len(nk) < 2 or nk in seen_toks:
                 continue
             seen_toks.add(nk)
+            if shared_wins is None:
+                shared_wins = self.running_windows(exclude_hwnds=exclude_hwnds)
             is_short_ascii = len(nk) <= 2 and nk.isascii()
-            for cand in self.search_apps(tok, limit=3, exclude_hwnds=exclude_hwnds):
+            for cand in self.search_apps(tok, limit=3, exclude_hwnds=exclude_hwnds, preloaded_windows=shared_wins):
                 if cand.match_score < 0.72:
                     continue
                 if is_short_ascii and not cand.running:

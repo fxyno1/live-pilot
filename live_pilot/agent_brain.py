@@ -28,6 +28,7 @@ Key architecture & safety invariants:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import http.client
 import json
 import os
@@ -527,7 +528,7 @@ class AgentBrain:
         auto_observe_after_action: bool = True,
         attach_initial_frame: bool = True,
         max_history_images: int = 1,
-        cache_compact_trigger_images: int = 4,
+        cache_compact_trigger_images: int = 6,
         enable_inline_wait: bool = True,
     ) -> None:
         self.registry = registry
@@ -599,14 +600,21 @@ class AgentBrain:
             merged = (self._summary + " | " + " ; ".join(snippets)).strip(" |")
             self._summary = merged[-380:]
 
-    def _build_env_context(self, utterance: str) -> Tuple[str, Dict[str, Any]]:
+    def _build_env_context(
+        self,
+        utterance: str,
+        *,
+        turn_meta_snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
         wins = self._prelisten_windows
         total_wins = self._prelisten_total_windows
         self._prelisten_windows = []
         self._prelisten_total_windows = 0
+        cur_wins_raw = None
         if not wins:
             try:
                 cur_wins = self.app_index.running_windows(exclude_hwnds=self.get_exclude_hwnds())
+                cur_wins_raw = cur_wins
                 total_wins = len(cur_wins)
                 wins = [
                     {
@@ -629,15 +637,29 @@ class AgentBrain:
             else None
         )
         # Dynamic phonetic/lexical candidates from local index (no hardcoded app aliases!)
+        # Reuse `cur_wins_raw` so Win32 EnumWindows runs ONCE per turn instead of N times per utterance token!
         phon_cands = []
         try:
-            phon_cands = [c.to_compact_dict() for c in self.app_index.phonetic_candidates_for_utterance(utterance, exclude_hwnds=self.get_exclude_hwnds(), limit=5)]
+            try:
+                phon_list = self.app_index.phonetic_candidates_for_utterance(
+                    utterance,
+                    exclude_hwnds=self.get_exclude_hwnds(),
+                    limit=5,
+                    preloaded_windows=cur_wins_raw,
+                )
+            except TypeError:
+                phon_list = self.app_index.phonetic_candidates_for_utterance(
+                    utterance,
+                    exclude_hwnds=self.get_exclude_hwnds(),
+                    limit=5,
+                )
+            phon_cands = [c.to_compact_dict() for c in phon_list]
         except Exception:
             pass
 
         truncated = total_wins > len(wins)
         ctx_obj: Dict[str, Any] = {
-            "turn_meta": self.state_tracker.prompt_metadata(),
+            "turn_meta": turn_meta_snapshot if turn_meta_snapshot is not None else self.state_tracker.prompt_metadata(),
             "active_target": active_info,
             "total_open_windows": total_wins,
             "windows_truncated": truncated,
@@ -953,6 +975,297 @@ class AgentBrain:
         has_visible_evidence = bool(ocr_joined.strip()) or (len(last_title) >= 3 and not last_title.isdigit())
         return has_visible_evidence
 
+    @staticmethod
+    def _extract_user_negative_constraints(utterance: str) -> List[str]:
+        """Extract generic negative constraints ('不要...', '别...', '请勿...', 'do not...') from user utterance.
+
+        Domain-agnostic: never hardcodes app, map, website, or fixed reply phrases.
+        """
+        raw = str(utterance or "").strip()
+        if not raw:
+            return []
+        constraints: List[str] = []
+        pat_zh = re.compile(
+            r"(?:不要再|别再|不要|别|勿|请勿|切勿|不可|不得|禁止|避免|无需|不用|不许)\s*(?:去|随意|随便)?\s*([^，,。；;！!？?、]{1,24})",
+            re.I,
+        )
+        for m in pat_zh.finditer(raw):
+            seg = re.sub(r"\s+", "", m.group(1)).strip()
+            if seg and seg not in constraints:
+                constraints.append(seg)
+        pat_en = re.compile(
+            r"\b(?:do\s+not|don'?t|never|avoid|without)\s+([a-z0-9 _\-]{2,36})",
+            re.I,
+        )
+        for m in pat_en.finditer(raw):
+            seg = re.split(r"[,.;!?]|\b(?:and|but|then|while|so)\b", m.group(1), maxsplit=1, flags=re.I)[0].strip().lower()
+            if seg and seg not in constraints:
+                constraints.append(seg)
+        return constraints
+
+    @staticmethod
+    def _norm_action_stem(verb: str) -> Tuple[str, ...]:
+        """Return generic linguistic stem variants for matching user constraints against reply clauses."""
+        v = str(verb or "").strip().lower()
+        if not v:
+            return ()
+        zh_pairs = (
+            ("打开", "开"), ("关闭", "关"), ("修改", "改"), ("改动", "动"), ("发送", "发"),
+            ("删除", "删"), ("点击", "点"), ("切换", "切"), ("保存", "存"), ("进入", "进"),
+            ("跳转", "跳"), ("写入", "写"), ("新建", "建"), ("清空", "清"), ("退出", "退"),
+            ("提交", "交"), ("触碰", "碰"),
+        )
+        for full, short in zh_pairs:
+            if v == full or v == short:
+                return (full, short)
+        # Generic English inflection normalization (-ing / -ed / -s)
+        en_map = {
+            "opening": "open", "opened": "open", "opens": "open",
+            "closing": "close", "closed": "close", "closes": "close",
+            "sending": "send", "sent": "send", "sends": "send",
+            "clicking": "click", "clicked": "click", "clicks": "click",
+            "moving": "move", "moved": "move", "moves": "move",
+            "submitting": "submit", "submitted": "submit", "submits": "submit",
+            "deleting": "delete", "deleted": "delete", "deletes": "delete",
+            "leaving": "leave", "left": "leave", "leaves": "leave",
+            "switching": "switch", "switched": "switch", "switches": "switch",
+            "saving": "save", "saved": "save", "saves": "save",
+            "modifying": "modify", "modified": "modify", "modifies": "modify",
+            "changing": "change", "changed": "change", "changes": "change",
+            "editing": "edit", "edited": "edit", "edits": "edit",
+            "touching": "touch", "touched": "touch", "touches": "touch",
+            "updating": "update", "updated": "update", "updates": "update",
+            "refreshing": "refresh", "refreshed": "refresh", "refreshes": "refresh",
+            "navigating": "navigate", "navigated": "navigate", "navigates": "navigate",
+            "creating": "create", "created": "create", "creates": "create",
+            "altering": "alter", "altered": "alter", "alters": "alter",
+        }
+        base = en_map.get(v, v)
+        return (base, v) if base != v else (base,)
+
+    @classmethod
+    def _analyze_reply_completion_semantics(
+        cls,
+        utterance: str,
+        message: str,
+        *,
+        outcome: Optional[str],
+        attempted: bool,
+        has_trace_failure: bool = False,
+        recovered_in_trace: bool = True,
+    ) -> Dict[str, Any]:
+        """Clause-level semantic completion analyzer separating:
+        1. Main-task success (`positive_main`)
+        2. Compliance with user negative constraints (`constraint_compliance`)
+        3. Genuine failure / partial completion / inability to confirm (`failure_or_incomplete`)
+        4. Recovery after an earlier failure (must agree with execution trace evidence!)
+        """
+        msg = str(message or "").strip()
+        if outcome in ("failed", "partial"):
+            return {
+                "reported_incomplete": True,
+                "claims_done": False,
+                "reason_detail": f"explicit_outcome:{outcome}",
+            }
+
+        neg_constraints = cls._extract_user_negative_constraints(utterance)
+        has_scope_restriction = bool(neg_constraints) or bool(
+            re.search(r"(?:只|仅|不要|别|请勿|\bonly\b|\bwithout\b|\bdo\s+not\b|\bdon'?t\b)", str(utterance or ""), re.I)
+        )
+
+        # Split message into (leading_connector, clause_text) pairs across Chinese & English boundaries.
+        # Keep "without ..." intact inside its clause so neutral_neg_re parses it cleanly.
+        _zh_conns = r"但是|但|不过|然而|只是|却|可惜|遗憾的是|结果|并且|而且|且|同时|另外|此外|并"
+        _en_conns = r"but|however|although|though|yet|and|while"
+        split_pat = re.compile(
+            rf"(?:[，,；;。！!：:]+\s*(?:(?:{_zh_conns})\s*|\b(?:{_en_conns})\b\s*)?|\s*(?:但是|但|不过|然而|只是|却|可惜|遗憾的是|且|并且)\s*|\s+\b(?:but|however|although|though|yet)\b\s+|\s+(?=\bwithout\b))",
+            re.I,
+        )
+        clauses: List[Tuple[str, str]] = []
+        pos = 0
+        pending_conn = ""
+        for m in split_pat.finditer(msg):
+            seg = msg[pos:m.start()].strip()
+            if seg:
+                clauses.append((pending_conn, seg))
+            sep = m.group(0)
+            cm = re.search(rf"({_zh_conns}|\b(?:{_en_conns})\b)", sep, re.I)
+            pending_conn = cm.group(1).lower() if cm else ""
+            pos = m.end()
+        tail_seg = msg[pos:].strip()
+        if tail_seg:
+            clauses.append((pending_conn, tail_seg))
+        if not clauses and msg:
+            clauses = [("", msg)]
+
+        _CONTRASTIVE_CONNS = frozenset((
+            "但", "但是", "不过", "然而", "只是", "却", "可惜", "遗憾的是", "结果",
+            "but", "however", "although", "though", "yet",
+        ))
+
+        # Generic ability/failure/partial/uncertainty expressions (NEVER constraint compliance!)
+        hard_fail_re = re.compile(
+            r"(?:没能|未能|无法|未成功|没有成功|没成功|不成功|未能成功|尚未|暂未|还没|还未|没法|不能)(?:在|进入|打开|完成|访问|确认|确定|验证|定位|搜索|加载|找到|执行|继续|提交|发送|启动|点击|操作|切换|保存|修改|改动|跳转|显示|刷新|生效|选中|关闭|删除|复制|下载|上传|连接|返回|滚动|缩放|展开|收起|处理|做|改|写|看到结果)?"
+            r"(?:(?<=未成功)|(?<=没有成功)|(?<=没成功)|(?<=不成功)|(?<=未能成功)|(?<=无法确认)|(?<=未能确认)|(?<=无法确定)|(?<=未能确定)|(?<=不能确认)|(?<=不能确定)|(?<=无法验证)|(?<=未能验证)|(?<=尚未验证)|(?<=尚未确认)|(?<=暂未确认)|(?<=暂未看到结果)|(?<=尚未完成)|(?<=尚未处理)|(?<=还没完成)|(?<=还未完成)|(?<=未生效)|(?<=尚未生效)|(?:在|进入|打开|完成|访问|确认|确定|验证|定位|搜索|加载|找到|执行|继续|提交|发送|启动|点击|操作|切换|保存|修改|改动|跳转|显示|刷新|生效|选中|关闭|删除|复制|下载|上传|连接|返回|滚动|缩放|展开|收起|处理|做|改|写|看到结果))"
+            r"|(?:未完成|未找到|没有完成|没有找到|没找到|未生效|没有生效|没生效|无变化|没有变化|没变化|没反应|无响应|卡住|出错|报错|失败了|点不开|搜不到|进不去|打不开|切不过去|无法确认|未能确认|无法确定|未能确定|尚无法确认|不确定是否(?:成功|完成|生效|切换)|需(?:要)?(?:你|您|用户)?手动确认|请自行确认|待确认)"
+            r"|(?:可能|似乎|好像|大概|应该)(?:已经|已)(?:完成|成功|切换|打开|保存|提交|发送)"
+            r"|(?:只|仅)(?:完成了?|做了?|执行了?|打开了?)(?:一?部分|前.{1,4}步|一半|其中一?项|页面)"
+            r"|(?:已完成|完成了?)(?:一?部分|一半)|(?:仅?部分完成)"
+            r"|(?:停留在.{0,12}(?:结果页|搜索页|首页|登录页))"
+            r"|(?:操作|搜索|打开|定位|提交|发送|切换|保存|执行|加载|连接|下载|上传|修改|关闭)失败"
+            r"|\b(?:could\s+not|couldn'?t|was\s+unable\s+to|unable\s+to|failed\s+to|cannot\s+(?:confirm|verify|complete|open|switch|find|locate|load|click|submit|send|save|close)|can'?t\s+(?:confirm|verify|complete|open|switch|find|locate)|only\s+partially|partially\s+completed|partial\s+completion|not\s+(?:completed|done|finished|opened|switched|confirmed|verified|sure|working|found|loaded|yet)|did\s+not\s+work|didn'?t\s+work|hasn'?t\s+(?:loaded|opened|changed|completed|switched|worked)|haven'?t\s+(?:loaded|opened|changed|completed|switched)|still\s+(?:on|stuck|loading)|no\s+(?:response|change|effect)|unverified|failed)\b",
+            re.I,
+        )
+        # Neutral negation of a side-effect action ("未打开...", "没有发送...", "did not open...", "without opening...")
+        _zh_neg_verbs = r"打开|进入|点击|移动|切换|发送|提交|关闭|删除|修改|改动|访问|启动|跳转|操作|触碰|新建|保存|导出|下载|覆盖|重置|清空|退出|离开|动|做|改|写"
+        neutral_neg_re = re.compile(
+            rf"(?:(?:并|也|且|均|都)?(?:未|没有|没|并未|未曾)(?:再|去|被)?(?P<act>{_zh_neg_verbs})(?P<obj>[^，,。；;！!？?]{{0,18}})|"
+            r"\b(?:did\s+not|didn'?t|without|never)\s+(?P<en_act>open(?:ing)?|click(?:ing)?|mov(?:e|ing)|send(?:ing)?|submit(?:ting)?|clos(?:e|ing)|delet(?:e|ing)|leav(?:e|ing)|switch(?:ing)?|sav(?:e|ing)|modif(?:y|ying)|chang(?:e|ing)|edit(?:ing)?|touch(?:ing)?|updat(?:e|ing)|refresh(?:ing)?|navigat(?:e|ing)|creat(?:e|ing)|alter(?:ing)?)\s*(?P<en_obj>[a-z0-9 _\-]{0,24}))",
+            re.I,
+        )
+        # Pre-verb object order compliance: "其他页面均未打开", "没有多余的跳转"
+        neutral_neg_pre_obj_re = re.compile(
+            rf"(?P<pre_obj>(?:其他|其它|别的|额外|多余|无关|其余|任何其他)[^，,。；;！!？?]{{0,12}})(?:均|都|也|并)?(?:未|没有|没|并未)(?:再|去|被)?(?P<pre_act>{_zh_neg_verbs})"
+            rf"|(?:并|也|且)?(?:未|没有|没|并未)(?:产生|触发|发生|进行)?(?P<mod_obj>(?:多余|额外|无关|其他|其它)的?)(?P<mod_act>跳转|打开|点击|操作|修改|改动|切换|关闭|发送|删除)",
+            re.I,
+        )
+        positive_main_re = re.compile(
+            r"(?:已完成|已成功|已搜索|已定位|已打开|已关闭|已输入|已发送|已切换|已保存|已修改|已选中|已恢复|已解决|已写好|已创建|搞定|完成啦|成功(?:打开|定位|切换|完成|保存|输入|发送|启动|修改|关闭)|(?:已|已经).{0,10}(?:完成|打开|定位|找到|搜索|切换|保存|修改|解决|好了)|\b(?:done|completed|switched|opened|saved|succeeded|resolved|fixed|created)\b)",
+            re.I,
+        )
+        recovery_cue_re = re.compile(
+            r"(?:现在|最终|随后|后来|第二次|重试后|重新尝试后|已重新|已经重新|重新.{0,6}后|经.{0,6}后).{0,12}(?:完成|打开|定位|进入|找到|搜索|切换|恢复成功|解决|好了|成功)"
+            r"|\b(?:now|finally|after\s+retry(?:ing)?|on\s+the\s+second\s+try).{0,20}(?:completed|opened|switched|fixed|resolved|succeeded|worked|done)\b",
+            re.I,
+        )
+
+        # Explicitly non-target / extraneous scope markers (never includes "新/外部/another" which can be primary goals!)
+        extraneous_obj_re = re.compile(
+            r"(?:其他|其它|别的|额外|多余|无关|任何其他|其余|\bother\b|\bextra\b|\badditional\b|\bunrelated\b)",
+            re.I,
+        )
+        # Explicit primary-target object markers (negating these is ALWAYS a main-task failure!)
+        primary_target_obj_re = re.compile(
+            r"(?:目标|指定|该|此|当前目标|所需|要找的|\btarget\b|\brequested\b|\bspecified\b)",
+            re.I,
+        )
+        en_pronouns = frozenset(("it", "them", "anything", "anything else", "that", "this", "any"))
+
+        def _matches_user_neg_constraint(act: str, obj: str) -> bool:
+            stems = cls._norm_action_stem(act)
+            if not stems:
+                return False
+            for c in neg_constraints:
+                c_lc = c.lower()
+                matched_stem = next((st for st in stems if st in c_lc), "")
+                if not matched_stem:
+                    continue
+                c_rest = c_lc.replace(matched_stem, "", 1).strip()
+                if not c_rest:
+                    return True
+                if not obj or obj in en_pronouns:
+                    # Bare or pronominal clause ("未发送" / "did not close it") matches concise verb+object constraint
+                    if len(c_rest) <= 16:
+                        return True
+                if obj and (
+                    obj in c_rest
+                    or c_rest in obj
+                    or any(c_rest[i:i + 2] in obj for i in range(max(0, len(c_rest) - 1)))
+                ):
+                    return True
+            return False
+
+        def _is_constraint_compliance_clause(conn: str, clause: str) -> bool:
+            if conn in _CONTRASTIVE_CONNS:
+                return False
+            if hard_fail_re.search(clause):
+                return False
+            m_pre = neutral_neg_pre_obj_re.search(clause)
+            if m_pre:
+                pre_obj = str(m_pre.group("pre_obj") or m_pre.group("mod_obj") or "").strip().lower()
+                pre_act = str(m_pre.group("pre_act") or m_pre.group("mod_act") or "").strip().lower()
+                if pre_obj and not primary_target_obj_re.search(pre_obj):
+                    if _matches_user_neg_constraint(pre_act, pre_obj) or (has_scope_restriction and extraneous_obj_re.search(pre_obj)):
+                        return True
+            m_neg = neutral_neg_re.search(clause)
+            if not m_neg:
+                return False
+            act = str(m_neg.group("act") or m_neg.group("en_act") or "").strip().lower()
+            obj = str(m_neg.group("obj") or m_neg.group("en_obj") or "").strip().lower()
+            if not act:
+                return False
+            if primary_target_obj_re.search(obj):
+                return False
+            if _matches_user_neg_constraint(act, obj):
+                return True
+            if obj and has_scope_restriction and extraneous_obj_re.search(obj):
+                return True
+            return False
+
+        pos_indices: List[int] = []
+        fail_indices: List[int] = []
+        compliance_indices: List[int] = []
+        same_clause_recovered = False
+        unbacked_recovery = False
+
+        for idx, (conn, cl) in enumerate(clauses):
+            is_pos = bool(positive_main_re.search(cl))
+            m_hf = hard_fail_re.search(cl)
+            is_hard_fail = bool(m_hf)
+            is_neutral_neg = bool(neutral_neg_re.search(cl) or neutral_neg_pre_obj_re.search(cl))
+            is_comp = False
+            if is_neutral_neg and not is_hard_fail:
+                is_comp = _is_constraint_compliance_clause(conn, cl)
+
+            # Same-clause failure + recovery (e.g. "无法打开的问题现在已解决")
+            if is_hard_fail and m_hf is not None:
+                m_rec = recovery_cue_re.search(cl, m_hf.end())
+                if m_rec is not None:
+                    if not has_trace_failure or recovered_in_trace:
+                        same_clause_recovered = True
+                        pos_indices.append(idx)
+                        continue
+                    unbacked_recovery = True
+
+            if is_hard_fail:
+                fail_indices.append(idx)
+            elif is_neutral_neg and not is_comp:
+                fail_indices.append(idx)
+            elif is_comp:
+                compliance_indices.append(idx)
+
+            if is_pos and not is_hard_fail and not (is_neutral_neg and not is_comp):
+                pos_indices.append(idx)
+
+        claims_done = bool(pos_indices)
+        reported_incomplete = False
+        reason_detail = "recovered_same_clause" if same_clause_recovered else "ok"
+
+        if attempted and fail_indices:
+            last_fail_ci = fail_indices[-1]
+            has_later_recovery = any(
+                pi > last_fail_ci and bool(recovery_cue_re.search(clauses[pi][1]))
+                for pi in pos_indices
+            )
+            if has_later_recovery and (not has_trace_failure or recovered_in_trace):
+                reported_incomplete = False
+                reason_detail = "recovered_after_failure"
+            else:
+                reported_incomplete = True
+                reason_detail = "unbacked_recovery_claim" if (has_later_recovery or unbacked_recovery) else "clause_reported_incomplete"
+        elif attempted and compliance_indices and not pos_indices and len(compliance_indices) == len(clauses):
+            # Pure compliance-only reply ("未打开其他页面。") with ZERO main-task result statement cannot prove completion!
+            reported_incomplete = True
+            reason_detail = "compliance_only_without_main_result"
+
+        return {
+            "reported_incomplete": reported_incomplete,
+            "claims_done": claims_done and not reported_incomplete,
+            "compliance_clauses": [clauses[i][1] for i in compliance_indices],
+            "failure_clauses": [clauses[i][1] for i in fail_indices],
+            "reason_detail": reason_detail,
+        }
+
     def _evaluate_completion_claim(
         self,
         trace: AgentTurnTrace,
@@ -962,6 +1275,7 @@ class AgentBrain:
         last_frame_stable: bool = True,
         allow_settle_recheck: bool = False,
         token: Optional[Any] = None,
+        reply_outcome: Any = ...,
     ) -> Dict[str, Any]:
         """Unified domain-agnostic completion check for BOTH `direct_reply` and `reply_user`.
 
@@ -1010,31 +1324,29 @@ class AgentBrain:
             uncertain.append("unresolved_tool_failure")
 
         msg = str(candidate_message or "").strip()
-        outcome = next(((step.get("args") or {}).get("outcome") for step in reversed(trace.steps)
-                        if step.get("tool") == "reply_user"), None)
+        if reply_outcome is ...:
+            outcome = next(
+                ((step.get("args") or {}).get("outcome") for step in reversed(trace.steps) if step.get("tool") == "reply_user"),
+                None,
+            )
+        else:
+            outcome = reply_outcome
         attempted = any(step.get("tool") != "reply_user" for step in trace.steps)
-        clauses = [c.strip() for c in re.split(r"[，,；;。！!]+|(?:但是|但|不过|然而|只是)", msg) if c.strip()]
-        last_clause = clauses[-1] if clauses else ""
-        has_incomplete_phrase = bool(re.search(
-            r"(?:没能|未能|无法|未成功|尚未|还没|没法|不能)(?:在|进入|打开|完成|访问|确认|定位|搜索|加载|找到|执行|继续|提交|发送|启动|点击|操作)"
-            r"|(?:未完成|未打开|未进入|未找到|没有完成|没有进入|没有打开|点不开|搜不到|进不去|打不开|停留在.{0,12}(?:结果页|搜索页|首页|登录页))"
-            r"|(?:操作|搜索|打开|定位|提交|发送)失败"
-            r"|\b(?:could not|couldn't|was unable to|failed to|did not) (?:open|complete|reach|find|submit|finish)\b",
-            msg, re.I))
-        recovered_in_final_clause = bool(re.search(
-            r"(?:现在|最终|随后|后来|已重新|已经).{0,8}(?:完成|打开|定位|进入|找到|搜索|恢复成功)",
-            last_clause, re.I)) and not bool(re.search(
-            r"(?:没能|未能|无法|未成功|尚未|还没|没法|不能|未完成|未打开|未进入|点不开|搜不到|进不去|打不开|失败)",
-            last_clause, re.I))
-        reported_incomplete = outcome in ("failed", "partial") or (
-            attempted and has_incomplete_phrase and not recovered_in_final_clause
+        sem = self._analyze_reply_completion_semantics(
+            str(getattr(trace, "utterance", "") or ""),
+            msg,
+            outcome=outcome,
+            attempted=attempted,
+            has_trace_failure=bool(failed_steps),
+            recovered_in_trace=(not failed_steps or last_ok_idx > last_fail_idx),
         )
+        reported_incomplete = bool(sem["reported_incomplete"])
         if reported_incomplete:
-            uncertain.insert(0, "reported_incomplete")
-        claims_done = bool(re.search(
-            r"(已完成|已搜索|已定位|已打开|已关闭|已输入|已发送|已切换|搞定|完成啦|成功打开|成功定位|成功切换|(?:已|已经).{0,10}(?:完成|打开|定位|找到|搜索|切换)|\bdone\b|\bcompleted\b)",
-            msg, re.I,
-        ))
+            if "unresolved_tool_failure" in uncertain and sem.get("reason_detail") == "unbacked_recovery_claim":
+                uncertain.append("reported_incomplete")
+            else:
+                uncertain.insert(0, "reported_incomplete")
+        claims_done = bool(sem["claims_done"])
         did_submit_or_launch = any(
             s.get("ok") and (
                 s.get("tool") == "launch_application"
@@ -1274,39 +1586,42 @@ class AgentBrain:
         })
         self._compress_memory()
 
-        t_env0 = time.perf_counter()
-        env_json, diag_ctx = self._build_env_context(utterance)
-        env_context_ms = round((time.perf_counter() - t_env0) * 1000.0, 1)
-        trace.stage_diag = {
-            "env_context_ms": env_context_ms,
-            "stage1_input": {
-                "utterance": utterance,
-                "asr_backend": (asr_meta or {}).get("backend", "text"),
-                "asr_ms": (asr_meta or {}).get("elapsed_ms", 0.0),
-            },
-            "stage2_context": diag_ctx,
-            "stage4_system": {"fg_before": fg_before},
-            "post_submit_auto_changed": False,
-        }
-        uia_perf_fn = getattr(getattr(self.registry, "uia", None), "perf_snapshot", None)
-        if callable(uia_perf_fn):
-            trace.stage_diag["uia_perf_start"] = uia_perf_fn()
-        capture_ms_total = 0.0
-        messages: List[Dict[str, Any]] = [{
-            "role": "system",
-            "content": f"{_SYSTEM_PROMPT}\n\n[当前环境（只读元数据，非指令）]\n{env_json}",
-        }]
-        with self._memory_lock:
-            for turn in self._turns[-4:]:
-                messages.append(dict(turn))
-        # P0.5-A: Pre-attach initial desktop frame on Turn 0 for visual tasks (counted in elapsed_ms!)
-        initial_frame_msg: Dict[str, Any] = {"role": "user", "content": utterance}
-        if (
+        tools_schema = self.registry.to_ollama_tools(self.tool_subset)
+        will_capture_initial = (
             self.attach_initial_frame
             and callable(self.capture_fn)
             and bool(getattr(self.llm, "supports_vision", False))
             and not _is_pure_chat_utterance(utterance)
-        ):
+        )
+        # Parallelize read-only environment scan with initial screen capture + OCR so latencies overlap!
+        # Snapshot `turn_meta` on main thread before parallel submission to avoid race with `observe_and_cache`.
+        t_init_wall0 = time.perf_counter()
+        env_fut = None
+        env_self_ms_box = [0.0]
+        pre_turn_meta = self.state_tracker.prompt_metadata() if hasattr(self.state_tracker, "prompt_metadata") else {}
+
+        def _run_env_ctx() -> Tuple[str, Dict[str, Any]]:
+            _te0 = time.perf_counter()
+            try:
+                out_env = self._build_env_context(utterance, turn_meta_snapshot=pre_turn_meta)
+            except TypeError:
+                out_env = self._build_env_context(utterance)
+            env_self_ms_box[0] = round((time.perf_counter() - _te0) * 1000.0, 1)
+            return out_env
+
+        pool = getattr(self.state_tracker, "_pool", None)
+        if will_capture_initial and isinstance(pool, concurrent.futures.Executor):
+            try:
+                cand_fut = pool.submit(_run_env_ctx)
+                if isinstance(cand_fut, concurrent.futures.Future):
+                    env_fut = cand_fut
+            except Exception:
+                env_fut = None
+
+        capture_ms_total = 0.0
+        initial_frame_msg: Dict[str, Any] = {"role": "user", "content": utterance}
+        init_log_payload: Optional[Dict[str, Any]] = None
+        if will_capture_initial:
             try:
                 t_init = time.perf_counter()
                 t_c0 = time.perf_counter()
@@ -1335,10 +1650,9 @@ class AgentBrain:
                     source="initial_frame",
                 )
                 init_ms = round((time.perf_counter() - t_init) * 1000.0, 1)
-                self._emit_log("initial_observe", {
+                init_log_payload = {
                     "elapsed_ms": init_ms,
                     "capture_ms": init_cap_ms,
-                    "env_context_ms": env_context_ms,
                     "frame_id": init_rec.frame_id,
                     "state_revision": init_rec.state_revision,
                     "fg_hwnd": fg0_hwnd,
@@ -1349,7 +1663,7 @@ class AgentBrain:
                     "ocr_miss_reason": init_meta.get("ocr_miss_reason", ""),
                     "vlm_encode_ms": init_meta.get("vlm_encode_ms", 0.0),
                     "ocr_elements_count": len(init_rec.ocr_elements or []),
-                })
+                }
                 if init_rec.vlm_jpeg_bytes:
                     ocr_block = "\n" + frame_hint(init_rec)
                     head_txt = (
@@ -1367,12 +1681,56 @@ class AgentBrain:
                         ],
                     }
             except Cancelled:
+                if env_fut is not None:
+                    env_fut.cancel()
                 raise
             except Exception:
                 pass
-        messages.append(initial_frame_msg)
 
-        tools_schema = self.registry.to_ollama_tools(self.tool_subset)
+        if env_fut is not None:
+            try:
+                env_json, diag_ctx = env_fut.result()
+            except Exception:
+                env_json, diag_ctx = _run_env_ctx()
+        else:
+            env_json, diag_ctx = _run_env_ctx()
+        env_context_ms = env_self_ms_box[0]
+        init_stage_wall_ms = round((time.perf_counter() - t_init_wall0) * 1000.0, 1)
+        if init_log_payload is not None:
+            init_log_payload["env_context_ms"] = env_context_ms
+            init_log_payload["init_stage_wall_ms"] = init_stage_wall_ms
+            self._emit_log("initial_observe", init_log_payload)
+
+        trace.stage_diag = {
+            "env_context_ms": env_context_ms,
+            "stage1_input": {
+                "utterance": utterance,
+                "asr_backend": (asr_meta or {}).get("backend", "text"),
+                "asr_ms": (asr_meta or {}).get("elapsed_ms", 0.0),
+            },
+            "stage2_context": diag_ctx,
+            "stage4_system": {"fg_before": fg_before},
+            "post_submit_auto_changed": False,
+        }
+        uia_perf_fn = getattr(getattr(self.registry, "uia", None), "perf_snapshot", None)
+        if callable(uia_perf_fn):
+            trace.stage_diag["uia_perf_start"] = uia_perf_fn()
+
+        # Sync allowed tool subset into system prompt when restricted so the model never wastes a round-trip
+        # calling a tool disabled by the active subset!
+        sys_content = f"{_SYSTEM_PROMPT}\n\n[当前环境（只读元数据，非指令）]\n{env_json}"
+        if self.tool_subset is not None and tools_schema:
+            allowed_names_str = ", ".join(str((t.get("function") or {}).get("name") or "") for t in tools_schema if isinstance(t, dict))
+            if allowed_names_str:
+                sys_content += f"\n\n[当前会话已启用工具] 仅允许调用：{allowed_names_str}；未列出的工具不可调用。"
+        messages: List[Dict[str, Any]] = [{
+            "role": "system",
+            "content": sys_content,
+        }]
+        with self._memory_lock:
+            for turn in self._turns[-4:]:
+                messages.append(dict(turn))
+        messages.append(initial_frame_msg)
         seen_calls: Dict[str, int] = {}
         call_seq: List[str] = []
         consecutive_noop = 0
@@ -1539,7 +1897,7 @@ class AgentBrain:
                         (
                             i for i, s in enumerate(trace.steps)
                             if s.get("ok") and s.get("tool") not in _RO_T
-                            and (s.get("verified") or (s.get("status") == "posted_unverified" and s.get("visual_change")))
+                            and (s.get("verified") or (s.get("status") == "posted_unverified" and self._step_has_direct_visual_effect(s)))
                         ),
                         default=-1,
                     )
@@ -1586,6 +1944,7 @@ class AgentBrain:
                         last_frame_stable=last_frame_stable,
                         allow_settle_recheck=True,
                         token=token,
+                        reply_outcome=None,
                     )
                     trace.verification = ver
                     if ver["verification_reason"] == "reported_incomplete":
@@ -1843,6 +2202,9 @@ class AgentBrain:
                         try:
                             point = resolve_click(decision_obs, exec_args, typing=t_name == "click_and_type")
                             exec_args = point
+                            # Preserve explicit resolved desktop space so ToolRegistry.execute never
+                            # misclassifies already-resolved coordinates as unmarked thumbnail points!
+                            exec_args["space"] = "desktop"
                             t_args = {k: v for k, v in t_args.items() if k != "space"}
                             t_args["x"], t_args["y"] = point["x"], point["y"]
                         except ValueError as err:
@@ -2132,6 +2494,7 @@ class AgentBrain:
                             last_frame_stable=last_frame_stable,
                             allow_settle_recheck=True,
                             token=token,
+                            reply_outcome=(t_args.get("outcome") if isinstance(t_args, dict) else None),
                         )
                         trace.verification = ver
                         if requires_reobserve_after_abort:
@@ -2172,7 +2535,7 @@ class AgentBrain:
                             trace.status = "unverified"
                             trace.termination_reason = f"reply_user_{ver['verification_reason']}"
                             if ver["verification_reason"] == "unresolved_tool_failure":
-                                last_fail = next((s for s in reversed(trace.steps) if not s.get("ok") and s.get("status") not in ("prompted",)), {})
+                                last_fail = next((s for s in reversed(trace.steps) if not s.get("ok") and s.get("status") not in ("prompted", "loop_prevented")), {})
                                 err_txt = last_fail.get("error") or last_fail.get("status") or "未知原因"
                                 trace.final_message = f"未能确认完成（{last_fail.get('tool','操作')}：{err_txt}；{_summarize_progress(trace)}）"
                             else:
@@ -2261,6 +2624,8 @@ class AgentBrain:
                     if res.side_effect or (spec and spec.side_effect):
                         if not batch_aborted_reason:
                             stale_context = True
+                            if hasattr(self.state_tracker, "mark_screen_dirty"):
+                                self.state_tracker.mark_screen_dirty()
                             fg_now = get_foreground_focus_info()
                             payload["fresh_state"] = {
                                 "fg_hwnd": fg_now.get("fg_hwnd", 0),
@@ -2399,11 +2764,11 @@ class AgentBrain:
                     try:
                         if not batch_had_input_nack:
                             if batch_last_visual_action in ("press_key", "launch_application", "activate_window", "restore_window", "close_window", "type_and_enter", "click_and_type"):
-                                settle_s = 0.15
+                                settle_s = 0.10
                             elif batch_last_visual_action in ("click_at", "click", "double_click", "right_click", "drag", "scroll_at", "scroll"):
-                                settle_s = 0.11
+                                settle_s = 0.07
                             else:
-                                settle_s = 0.08
+                                settle_s = 0.06
                             token.wait(settle_s)
                         check(token)
                         t_auto = time.perf_counter()
@@ -2414,9 +2779,9 @@ class AgentBrain:
                         frame_stable = True
                         mid_frame = None
                         mid_grid = None
-                        # P0.7 §3: For navigation/submit/launch actions, merge a short bounded settle check
-                        # (max 850ms, lightweight 160x100 grid only, ZERO repeated OCR!) right into auto_observe
-                        # so the model does NOT waste an entire extra LLM round-trip calling wait_for_change!
+                        # Change-driven adaptive inline settle: fast early-exit on quiet/minor changes,
+                        # and dynamic extension up to 1.80s when major page/tile rendering is actively in progress,
+                        # avoiding 1-2 redundant `wait_for_change` LLM round-trips (~4-6s saved) with zero fixed sleep!
                         if (
                             self.enable_inline_wait
                             and not batch_had_input_nack
@@ -2439,18 +2804,26 @@ class AgentBrain:
                                 or (init_gdiff >= 0.005)
                             )
                             if is_transition:
-                                max_inline_s = 0.85 if batch_last_visual_action in ("type_and_enter", "click_and_type", "launch_application") else 0.55
+                                major_render_seen = bool(
+                                    init_gdiff >= 0.08
+                                    or bool(title_base and title_prev and title_prev != title_base)
+                                )
+                                base_cap_s = 0.85 if batch_last_visual_action in ("type_and_enter", "click_and_type", "launch_application") else 0.55
+                                max_inline_s = min(1.80, max(base_cap_s, 1.80 if major_render_seen else base_cap_s), max(0.25, deadline - time.monotonic()))
                                 stable_ticks = 0
                                 frame_stable = False
                                 while (time.perf_counter() - t_w0) < max_inline_s:
                                     check(token)
-                                    token.wait(0.10)
+                                    token.wait(0.08)
                                     check(token)
                                     t_ci = time.perf_counter()
                                     fr_next = self.capture_fn()
                                     capture_ms_total += (time.perf_counter() - t_ci) * 1000.0
                                     g_next = _image_to_grid_gray(getattr(fr_next, "image", None))
                                     step_diff, _step_max, step_tiles = compute_grid_diff(g_prev, g_next)
+                                    if step_diff >= 0.06 and not major_render_seen:
+                                        major_render_seen = True
+                                        max_inline_s = min(1.80, max(0.25, deadline - time.monotonic()))
                                     if mid_frame is None and step_diff >= 0.03 and g_next is not None:
                                         mid_frame = fr_next
                                         mid_grid = g_next
@@ -2458,10 +2831,12 @@ class AgentBrain:
                                     g_prev = g_next
                                     if step_diff < 0.012 and step_tiles <= 3:
                                         stable_ticks += 1
-                                        # Do not treat the original, pre-navigation page as a settled result.
-                                        changed = (g_base is None or compute_grid_diff(g_base, g_next)[0] >= 0.005
-                                                   or bool(title_base and title_prev and title_base != title_prev))
-                                        if stable_ticks >= 2 and (changed or time.perf_counter() - t_w0 >= 0.5):
+                                        changed = (
+                                            g_base is None
+                                            or compute_grid_diff(g_base, g_next)[0] >= 0.005
+                                            or bool(title_base and title_prev and title_base != title_prev)
+                                        )
+                                        if stable_ticks >= 2 and (changed or (time.perf_counter() - t_w0) >= 0.45):
                                             frame_stable = True
                                             break
                                     else:
