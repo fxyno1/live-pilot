@@ -21,10 +21,11 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .app_index import is_window_elevated
 from .assistant_local import Cancelled, Gate, check
@@ -127,6 +128,108 @@ def _target_root_at(x: int, y: int) -> Tuple[int, int]:
     return (root, int(pid.value))
 
 
+_GW_HWNDNEXT = 2
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_LAYERED = 0x00080000
+
+
+def _iter_top_windows_at_z_order(x: int, y: int, start_hwnd: int) -> List[Tuple[int, int]]:
+    """Enumerate visible, non-minimized top-level windows beneath `start_hwnd` whose rect contains `(x, y)`."""
+    if _user32 is None or not start_hwnd:
+        return []
+    out: List[Tuple[int, int]] = []
+    cur = int(_user32.GetWindow(wt.HWND(int(start_hwnd)), _GW_HWNDNEXT) or 0)
+    visited = {int(start_hwnd)}
+    steps = 0
+    while cur and cur not in visited and steps < 512:
+        visited.add(cur)
+        steps += 1
+        try:
+            if _user32.IsWindowVisible(wt.HWND(cur)) and not _user32.IsIconic(wt.HWND(cur)):
+                ex = int(_user32.GetWindowLongW(wt.HWND(cur), _GWL_EXSTYLE) or 0)
+                click_through = bool((ex & _WS_EX_LAYERED) and (ex & _WS_EX_TRANSPARENT))
+                if not click_through:
+                    rc = wt.RECT()
+                    if _user32.GetWindowRect(wt.HWND(cur), ctypes.byref(rc)):
+                        if rc.left <= x < rc.right and rc.top <= y < rc.bottom:
+                            pid = wt.DWORD(0)
+                            _user32.GetWindowThreadProcessId(wt.HWND(cur), ctypes.byref(pid))
+                            if int(pid.value) > 0:
+                                out.append((int(cur), int(pid.value)))
+        except Exception:
+            pass
+        cur = int(_user32.GetWindow(wt.HWND(cur), _GW_HWNDNEXT) or 0)
+    return out
+
+
+def _resolve_target_root_at(
+    x: int,
+    y: int,
+    *,
+    exclude_hwnds: Sequence[int] = (),
+    self_pid: int = 0,
+    expected_hwnd: int = 0,
+    expected_pid: int = 0,
+    top_hit_fn: Optional[Callable[[int, int], Tuple[int, int]]] = None,
+    below_windows_fn: Optional[Callable[[int, int, int], List[Tuple[int, int]]]] = None,
+) -> Tuple[int, int, str]:
+    """Resolve and verify the real target window at `(x, y)` without hitting Pilot's own windows.
+
+    Safety invariants:
+    1. NEVER deliver to a window belonging to Pilot (`exclude_hwnds` or `self_pid`).
+    2. ONLY step past confirmed Pilot occlusion layers; NEVER skip a third-party window or OS dialog.
+    3. Cross-check against decision-frame `expected_hwnd` / `expected_pid` when provided; if a third-party
+       window occludes the target, or the target vanished / changed PID, refuse with a clear reason.
+    """
+    hit_fn = top_hit_fn if top_hit_fn is not None else _target_root_at
+    root, pid = hit_fn(int(x), int(y))
+    root, pid = int(root or 0), int(pid or 0)
+    if not root or not pid:
+        return (0, 0, "target_unavailable")
+
+    excl_set = {int(h) for h in (exclude_hwnds or ()) if int(h or 0) > 0}
+    exp_h = int(expected_hwnd or 0)
+    exp_p = int(expected_pid or 0)
+    own_pid = int(self_pid or 0)
+
+    def _is_pilot_self(h: int, p: int) -> bool:
+        return (h in excl_set) or (own_pid > 0 and p == own_pid)
+
+    if not _is_pilot_self(root, pid):
+        # Top window is a real external window: NEVER skip past it!
+        if exp_h > 0 and root != exp_h:
+            return (root, pid, "occluded_by_other_window")
+        if exp_p > 0 and pid != exp_p:
+            return (root, pid, "target_pid_mismatch")
+        return (root, pid, "")
+
+    # Top window belongs to Pilot itself (e.g., floating bar excluded from screenshot capture).
+    # Walk Z-order strictly beneath Pilot layers and stop at the VERY FIRST non-Pilot visible window!
+    enum_fn = below_windows_fn if below_windows_fn is not None else _iter_top_windows_at_z_order
+    candidates = enum_fn(int(x), int(y), root)
+    first_non_pilot: Optional[Tuple[int, int]] = None
+    for ch, cp in candidates:
+        ch, cp = int(ch or 0), int(cp or 0)
+        if not ch or not cp:
+            continue
+        if _is_pilot_self(ch, cp):
+            continue
+        first_non_pilot = (ch, cp)
+        break
+
+    if first_non_pilot is None:
+        return (0, 0, "self_occluded_no_target")
+
+    under_root, under_pid = first_non_pilot
+    # Cross-confirm against the decision-frame bound target whenever available!
+    if exp_h > 0 and under_root != exp_h:
+        return (under_root, under_pid, "occluded_by_other_window")
+    if exp_p > 0 and under_pid != exp_p:
+        return (under_root, under_pid, "target_pid_mismatch")
+    return (under_root, under_pid, "")
+
+
 @dataclass
 class VisualMouseResult:
     ok: bool
@@ -161,6 +264,11 @@ class SkydiveVisualMouseDriver:
         idle_wait_s: float = 0.75,
         restore_anchor: bool = True,
         event_logger: Optional[Any] = None,
+        get_exclude_hwnds: Optional[Callable[[], Sequence[int]]] = None,
+        get_expected_target: Optional[Callable[[], Tuple[int, int]]] = None,
+        on_self_occlusion: Optional[Callable[[Tuple[int, int]], None]] = None,
+        exclude_self_pid: Optional[bool] = None,
+        below_windows_fn: Optional[Callable[[int, int, int], List[Tuple[int, int]]]] = None,
     ) -> None:
         self.gate = gate
         self.input_monitor = input_monitor
@@ -168,9 +276,48 @@ class SkydiveVisualMouseDriver:
         self.idle_wait_s = float(idle_wait_s)
         self.restore_anchor = bool(restore_anchor)
         self.event_logger = event_logger
+        self.get_exclude_hwnds = get_exclude_hwnds
+        self.get_expected_target = get_expected_target
+        self.on_self_occlusion = on_self_occlusion
+        self.exclude_self_pid = (get_exclude_hwnds is not None) if exclude_self_pid is None else bool(exclude_self_pid)
+        self._below_windows_fn = below_windows_fn
         self._lock = threading.Lock()
         self._last_overlay_xy: Optional[Tuple[int, int]] = None
         self.action_log: List[Dict[str, Any]] = []
+
+    def _resolve_target_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
+    ) -> Tuple[int, int, str]:
+        excl: Sequence[int] = ()
+        if callable(self.get_exclude_hwnds):
+            try:
+                excl = tuple(int(h) for h in (self.get_exclude_hwnds() or ()) if int(h or 0) > 0)
+            except Exception:
+                excl = ()
+        exp_h = int(expected_hwnd or 0)
+        exp_p = int(expected_pid or 0)
+        if exp_h <= 0 and exp_p <= 0 and callable(self.get_expected_target):
+            try:
+                eh, ep = self.get_expected_target()
+                exp_h, exp_p = int(eh or 0), int(ep or 0)
+            except Exception:
+                exp_h, exp_p = 0, 0
+        own_pid = os.getpid() if self.exclude_self_pid else 0
+        return _resolve_target_root_at(
+            int(x),
+            int(y),
+            exclude_hwnds=excl,
+            self_pid=own_pid,
+            expected_hwnd=exp_h,
+            expected_pid=exp_p,
+            top_hit_fn=_target_root_at,
+            below_windows_fn=self._below_windows_fn,
+        )
 
     def _send(self, inputs: List[_MOUSE_INPUT_STRUCT]) -> Tuple[int, int]:
         if _user32 is None or not inputs:
@@ -641,10 +788,27 @@ class IndependentVisualMouseDriver(SkydiveVisualMouseDriver):
     def _send(self, *args, **kwargs):
         raise RuntimeError("System mouse injection disabled")
 
-    def _dispatch(self, op, x, y, token, *, button="left", double=False, label="", delta=0, end=None, steps=12):
+    def _dispatch(
+        self,
+        op,
+        x,
+        y,
+        token,
+        *,
+        button="left",
+        double=False,
+        label="",
+        delta=0,
+        end=None,
+        steps=12,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
+    ):
         check(token)
         xy = (int(x), int(y))
-        root, pid = _target_root_at(*xy)
+        root, pid, resolve_err = self._resolve_target_at(
+            *xy, expected_hwnd=expected_hwnd, expected_pid=expected_pid
+        )
 
         def result(ok, reason, yielded=False, partial=False, extra_meta=None):
             extra = {
@@ -662,6 +826,13 @@ class IndependentVisualMouseDriver(SkydiveVisualMouseDriver):
                 extra=extra,
             ))
 
+        if resolve_err:
+            if resolve_err.startswith("self_occluded") and callable(self.on_self_occlusion):
+                try:
+                    self.on_self_occlusion(xy)
+                except Exception:
+                    pass
+            return result(False, resolve_err)
         if not root or not pid:
             return result(False, "target_unavailable")
         if is_window_elevated(root, pid):
@@ -683,18 +854,27 @@ class IndependentVisualMouseDriver(SkydiveVisualMouseDriver):
             reason = self._check_yield(token, base)
             if reason:
                 return False, reason
-            if _target_root_at(*xy) != (root, pid) or self.direct.resolve_child_target(root, pid, xy) != target:
-                return False, "target_changed"
+            cur_root, cur_pid, cur_err = self._resolve_target_at(
+                *xy, expected_hwnd=root, expected_pid=pid
+            )
+            if cur_err or (cur_root, cur_pid) != (root, pid) or self.direct.resolve_child_target(root, pid, xy) != target:
+                return False, cur_err or "target_changed"
             return True, ""
 
         ready, reason = guard()
         if not ready:
-            return result(False, reason, True, extra_meta={"anim_ms": anim_ms})
+            return result(
+                False,
+                reason,
+                yielded=reason in ("user_active", "yielded", "frozen", "cancelled"),
+                extra_meta={"anim_ms": anim_ms},
+            )
         if end is not None:
             from .independent_input import (
                 _post_message, _makelparam, _screen_to_client, WM_LBUTTONDOWN, WM_MOUSEMOVE, MK_LBUTTON,
             )
-            if _target_root_at(*end) != (root, pid):
+            end_root, end_pid, end_err = self._resolve_target_at(*end, expected_hwnd=root, expected_pid=pid)
+            if end_err or (end_root, end_pid) != (root, pid):
                 return result(False, "cross_window_drag_unsupported", extra_meta={"anim_ms": anim_ms})
             t_post0 = time.perf_counter()
             child, pos = target.child_hwnd, target.local_xy
@@ -712,8 +892,9 @@ class IndependentVisualMouseDriver(SkydiveVisualMouseDriver):
                         break
                     pt = tuple(round(a + (b - a) * i / n) for a, b in zip(xy, end))
                     nxt = _screen_to_client(child, *pt)
-                    if not nxt or _target_root_at(*pt) != (root, pid):
-                        reason = "target_changed"
+                    pt_root, pt_pid, pt_err = self._resolve_target_at(*pt, expected_hwnd=root, expected_pid=pid)
+                    if not nxt or pt_err or (pt_root, pt_pid) != (root, pid):
+                        reason = pt_err or "target_changed"
                         break
                     if not _post_message(child, WM_MOUSEMOVE, MK_LBUTTON, _makelparam(*nxt))[0]:
                         reason = "drag_move_failed"
@@ -779,12 +960,12 @@ class IndependentVisualMouseDriver(SkydiveVisualMouseDriver):
             },
         )
 
-    def click_at(self, x, y, *, token, button="left", double=False, label="", restore_cursor=None):
-        return self._dispatch("click", x, y, token, button=button, double=double, label=label)
+    def click_at(self, x, y, *, token, button="left", double=False, label="", restore_cursor=None, expected_hwnd=None, expected_pid=None):
+        return self._dispatch("click", x, y, token, button=button, double=double, label=label, expected_hwnd=expected_hwnd, expected_pid=expected_pid)
 
-    def scroll_at(self, x, y, *, token, direction="down", notches=4):
+    def scroll_at(self, x, y, *, token, direction="down", notches=4, expected_hwnd=None, expected_pid=None):
         delta = WHEEL_DELTA * max(1, min(15, int(notches))) * (1 if direction == "up" else -1)
-        return self._dispatch("scroll", x, y, token, delta=delta)
+        return self._dispatch("scroll", x, y, token, delta=delta, expected_hwnd=expected_hwnd, expected_pid=expected_pid)
 
-    def drag(self, x0, y0, x1, y1, *, token, steps=12):
-        return self._dispatch("drag", x0, y0, token, end=(int(x1), int(y1)), steps=steps, label="拖拽")
+    def drag(self, x0, y0, x1, y1, *, token, steps=12, expected_hwnd=None, expected_pid=None):
+        return self._dispatch("drag", x0, y0, token, end=(int(x1), int(y1)), steps=steps, label="拖拽", expected_hwnd=expected_hwnd, expected_pid=expected_pid)

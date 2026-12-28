@@ -588,16 +588,16 @@ class CloudBrainAndSettingsTests(unittest.TestCase):
         sa = Mock()
         sa.active_target = None
         reg = build_default_tool_registry(app_index=idx, screen_agent=sa, uia=Mock(), grounder=Mock(), recent_actions_getter=lambda: [])
-        calls = {"obs": 0, "key": 0}
+        calls = {"obs": 0, "query": 0}
         reg.register(ToolSpec("observe_screen", "mock obs", {"type": "object", "properties": {"include_ocr": {"type": "boolean"}}}, lambda _a, _t: (calls.__setitem__("obs", calls["obs"] + 1) or ToolResult(True, "observed", verified=True))))
-        reg.register(ToolSpec("press_key", "mock key", {"type": "object", "properties": {"key": {"type": "string"}}}, lambda _a, _t: (calls.__setitem__("key", calls["key"] + 1) or ToolResult(True, "hotkey", verified=True, side_effect=True)), side_effect=True))
+        reg.register(ToolSpec("list_windows", "mock read-only query", {"type": "object", "properties": {"query": {"type": "string"}}}, lambda _a, _t: (calls.__setitem__("query", calls["query"] + 1) or ToolResult(True, "listed", verified=True, side_effect=False)), side_effect=False))
 
         warns = []
         llm = Mock()
         llm.model = "mock-cloud"
         llm.chat_with_tools.side_effect = (
-            [([{"id": f"k{i}", "function": {"name": "press_key", "arguments": {"key": "enter"}}}], "", {"wall_ms": 1}) for i in range(32)]
-            + [([], "全部完成。", {"wall_ms": 1})]
+            [([{"id": f"q{i}", "function": {"name": "list_windows", "arguments": {"query": "doc"}}}], "", {"wall_ms": 1}) for i in range(32)]
+            + [([], "全部查询完成。", {"wall_ms": 1})]
         )
         brain = AgentBrain(
             registry=reg,
@@ -608,10 +608,10 @@ class CloudBrainAndSettingsTests(unittest.TestCase):
             hard_max_calls=50,
             max_repeat_warn=30,
         )
-        tr = brain.run_turn("连续按回车", threading.Event())
-        self.assertEqual(calls["key"], 32)  # NOT stopped at 1 or 30!
+        tr = brain.run_turn("持续查看窗口列表", threading.Event())
+        self.assertEqual(calls["query"], 32)  # Read-only queries warn after 30 instead of stopping!
         self.assertEqual(tr.status, "completed")
-        self.assertEqual(len(warns), 2)     # Warned on calls #31 and #32!
+        self.assertEqual(len(warns), 2)       # Warned on calls #31 and #32!
         self.assertIn("31 次", warns[0])
         self.assertIn("32 次", warns[1])
 

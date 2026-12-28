@@ -255,6 +255,7 @@ class SkydiveOverlayApp:
         self._drag_origin = (0, 0)
         self.bar_hwnd: int = 0
         self.overlay_hwnd: int = 0
+        self._popup_hwnds: set[int] = set()
 
         # Non-private observability telemetry
         self.cursor_trail: List[Tuple[float, float, str]] = []
@@ -308,6 +309,7 @@ class SkydiveOverlayApp:
             is_user_idle=lambda: self.input_monitor.is_user_idle(),
         )
         if self.use_agent_brain and self.brain_client is not None:
+            self.state_tracker = DesktopStateTracker()
             self.visual_mouse_driver: Optional[IndependentVisualMouseDriver] = (
                 IndependentVisualMouseDriver(
                     gate=self.gate,
@@ -315,11 +317,13 @@ class SkydiveOverlayApp:
                     on_point=self._cb_point,
                     direct_driver=self.direct_driver,
                     event_logger=self.session_logger,
+                    get_exclude_hwnds=self._get_self_hwnds,
+                    get_expected_target=self._get_expected_pointer_target,
+                    on_self_occlusion=self._dodge_bar_from_point,
                 )
                 if self.use_visual_mouse
                 else None
             )
-            self.state_tracker = DesktopStateTracker()
             self.tool_registry = build_default_tool_registry(
                 app_index=self.app_index,
                 screen_agent=self.agent,
@@ -375,7 +379,43 @@ class SkydiveOverlayApp:
         return max(1, int(round(px * self.dpi_scale)))
 
     def _get_self_hwnds(self) -> List[int]:
-        return [h for h in (self.bar_hwnd, self.overlay_hwnd) if h]
+        hwnds: List[int] = []
+        for h in (getattr(self, "bar_hwnd", 0), getattr(self, "overlay_hwnd", 0)):
+            if h:
+                hwnds.append(int(h))
+        aa_cur = getattr(self, "_aa_cursor_win", None)
+        if aa_cur is not None:
+            ah = int(getattr(aa_cur, "hwnd", 0) or 0)
+            if ah:
+                hwnds.append(ah)
+        for ann in getattr(self, "_annotations", ()) or ():
+            for k in ("aa_stroke_win", "aa_label_win"):
+                w = ann.get(k)
+                wh = int(getattr(w, "hwnd", 0) or 0) if w is not None else 0
+                if wh:
+                    hwnds.append(wh)
+        for ph in getattr(self, "_popup_hwnds", ()) or ():
+            if ph:
+                hwnds.append(int(ph))
+        return list(dict.fromkeys(hwnds))
+
+    def _get_expected_pointer_target(self) -> Tuple[int, int]:
+        """Return `(expected_hwnd, expected_pid)` bound to the current decision frame (excluding Pilot)."""
+        excl = set(self._get_self_hwnds())
+        tracker = getattr(self, "state_tracker", None)
+        obs = getattr(tracker, "last_observed", None) if tracker is not None else None
+        if obs is not None:
+            oh = int(getattr(obs, "fg_hwnd", 0) or 0)
+            op = int(getattr(obs, "fg_pid", 0) or 0)
+            if oh > 0 and oh not in excl:
+                return (oh, op)
+        active = getattr(getattr(self, "agent", None), "active_target", None)
+        if active is not None:
+            ah = int(getattr(active, "hwnd", 0) or 0)
+            ap = int(getattr(active, "pid", 0) or 0)
+            if ah > 0 and ah not in excl:
+                return (ah, ap)
+        return (0, 0)
 
     def _cb_point(self, x: int, y: int, st: str, lbl: str, bbox: Any = None) -> None:
         tok = getattr(self._tls, "token", None)
@@ -1180,6 +1220,29 @@ class SkydiveOverlayApp:
         except Exception:
             self._hi_res_timer_on = False
 
+    def _dodge_bar_from_point(self, xy: Tuple[int, int]) -> None:
+        """Move the floating bar away from an occluded target point onto the opposite screen edge."""
+        def _move() -> None:
+            try:
+                if getattr(self, "closing", False):
+                    return
+                rx = int(self.root.winfo_x())
+                ry = int(self.root.winfo_y())
+                rw = max(1, int(self.root.winfo_width()))
+                rh = max(1, int(self.root.winfo_height()))
+                px, py = int(xy[0]), int(xy[1])
+                if not (rx - 12 <= px <= rx + rw + 12 and ry - 12 <= py <= ry + rh + 12):
+                    return
+                sh = int(getattr(self, "screen_h", 1080) or 1080)
+                new_y = self._sp(24) if py > sh // 2 else max(24, sh - rh - self._sp(62))
+                self.root.geometry(f"+{rx}+{new_y}")
+            except Exception:
+                pass
+        try:
+            self.root.after(0, _move)
+        except Exception:
+            pass
+
     def _confirm_action(self, token: Any, description: str) -> bool:
         if token.is_set() or self.gate.frozen or self.closing:
             return False
@@ -1199,6 +1262,10 @@ class SkydiveOverlayApp:
             top.title("Live Pilot · 确认敏感操作")
             top.configure(bg=BAR_BG, padx=16, pady=12)
             top.attributes("-topmost", True)
+            top.update_idletasks()
+            top_hwnd = int(ctypes.windll.user32.GetParent(top.winfo_id()) or top.winfo_id()) if sys.platform == "win32" else 0
+            if top_hwnd:
+                getattr(self, "_popup_hwnds", set()).add(top_hwnd)
             tk.Label(top, text=description, bg=BAR_BG, fg="#F8FAFC", font=(FONT, 10), wraplength=420, justify="left").pack(pady=(0, 10))
             row = tk.Frame(top, bg=BAR_BG)
             row.pack(fill="x")
@@ -1208,6 +1275,8 @@ class SkydiveOverlayApp:
                     return
                 ok_flag[0] = ans and not token.is_set() and not self.gate.frozen
                 self.confirm_popup = None
+                if top_hwnd:
+                    getattr(self, "_popup_hwnds", set()).discard(top_hwnd)
                 try:
                     top.destroy()
                 except Exception:

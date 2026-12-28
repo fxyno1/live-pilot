@@ -1165,15 +1165,35 @@ class TestVisualLoopGuardV065(unittest.TestCase):
         self.assertEqual(d_p2.decision, "stop")
         self.assertEqual(d_p2.reason, "action_period_cycle")
 
-        # 5. ZERO false positives: legitimate repeated zoom-in clicks (+) across distinct states S0->S1->...->S6
-        gz = VisualLoopGuard()
+        # 5A. Unspecified repeat intent: repeated zoom-in clicks (+) across distinct states MUST stop runaway streak
+        # (allow 4, intercept 5th to verify direction/target, hard-stop if repeated without pivot)
+        gz = VisualLoopGuard(utterance="放大地图")
         gz.register_observation(_rec(1, (10, 10, 10)))
-        for k in range(1, 7):
+        for k in range(1, 5):
             cur = gz.current_state_id
-            dz = gz.check_before_action(cur, "click_at", {"x": 900, "y": 700})
+            dz = gz.check_before_action(cur, "click_at", {"x": 900, "y": 700, "label": "放大 +"})
             self.assertEqual(dz.decision, "allow")
             nxt, _ = gz.register_observation(_rec(k + 1, (k * 38, k * 38, k * 38)))
-            gz.record_transition(step=k, from_state_id=cur, action_key=dz.action_key, desc=dz.desc, to_state_id=nxt, had_visual_change=True)
+            gz.record_transition(step=k, from_state_id=cur, action_key=dz.action_key, target_key=dz.target_key, desc=dz.desc, to_state_id=nxt, had_visual_change=True)
+        d5 = gz.check_before_action(gz.current_state_id, "click_at", {"x": 900, "y": 700, "label": "放大 +"})
+        self.assertEqual(d5.decision, "intercept")
+        self.assertEqual(d5.reason, "repeated_action_streak")
+
+        # 5B. Explicit exact count ("连续放大6次"): allows EXACTLY 6 clicks, blocks 7th!
+        gz6 = VisualLoopGuard(utterance="连续放大6次")
+        gz6.register_observation(_rec(1, (10, 10, 10)))
+        for k in range(1, 7):
+            cur = gz6.current_state_id
+            dz6 = gz6.check_before_action(cur, "click_at", {"x": 900, "y": 700, "label": "放大 +"})
+            self.assertEqual(dz6.decision, "allow")
+            nxt, _ = gz6.register_observation(_rec(k + 1, (k * 35, k * 35, k * 35)))
+            gz6.record_transition(
+                step=k, from_state_id=cur, action_key=dz6.action_key, target_key=dz6.target_key,
+                desc=dz6.desc, to_state_id=nxt, had_visual_change=True, exact_scope_matched=dz6.exact_scope_matched,
+            )
+        d7 = gz6.check_before_action(gz6.current_state_id, "click_at", {"x": 900, "y": 700, "label": "放大 +"})
+        self.assertEqual(d7.decision, "stop")
+        self.assertEqual(d7.reason, "exact_count_reached")
 
         # 6. ZERO false positives: revisiting S0 and taking a DIFFERENT action is allowed
         d_new = g1.check_before_action(s0, "click_at", {"x": 80, "y": 180})

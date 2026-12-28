@@ -255,6 +255,17 @@ def is_taskbar_point(
         return False
 
 
+def get_window_pid_fast(hwnd: int) -> int:
+    if _user32 is None or not hwnd:
+        return 0
+    try:
+        pid = ctypes.wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(ctypes.wintypes.HWND(int(hwnd)), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
 def get_window_rect_and_dpi(hwnd: int) -> Tuple[Optional[Tuple[int, int, int, int]], int]:
     """Return `((left, top, right, bottom), dpi)` for `hwnd`, or `(None, 0)` when unavailable."""
     if not hwnd or _user32 is None:
@@ -304,6 +315,7 @@ class CachedFrameRecord:
     height: int
     origin_x: int = 0
     origin_y: int = 0
+    fg_pid: int = 0
     fg_rect: Optional[Tuple[int, int, int, int]] = None
     fg_dpi: int = 0
     screen_rect_at_capture: Optional[Tuple[int, int, int, int]] = None
@@ -476,6 +488,7 @@ class DesktopStateTracker:
         prepare_vlm_jpeg: bool = True,
         source: str = "observe_screen",
         fresh_ocr: Optional[Dict[str, Any]] = None,
+        fg_pid: int = 0,
     ) -> Tuple[CachedFrameRecord, Dict[str, Any]]:
         """Process one captured `ScreenFrame` with non-renewing multi-scale OCR cache and parallel VLM encoding."""
         now_ms = time.monotonic() * 1000.0
@@ -575,6 +588,7 @@ class DesktopStateTracker:
             except Exception:
                 vlm_size = None
         fg_rect, fg_dpi = get_window_rect_and_dpi(int(fg_hwnd))
+        eff_fg_pid = int(fg_pid) if int(fg_pid or 0) > 0 else get_window_pid_fast(int(fg_hwnd))
         cap_screen_rect = get_virtual_screen_rect()
         patches = (
             _extract_bbox_patches(img, elements, origin_x=ox, origin_y=oy)
@@ -592,6 +606,7 @@ class DesktopStateTracker:
             height=fh,
             origin_x=ox,
             origin_y=oy,
+            fg_pid=eff_fg_pid,
             fg_rect=fg_rect,
             fg_dpi=fg_dpi,
             screen_rect_at_capture=cap_screen_rect,
@@ -645,6 +660,7 @@ class DesktopStateTracker:
         extract_fn: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         ocr_on_major_change: bool = True,
         prepare_vlm_jpeg: bool = True,
+        fg_pid: int = 0,
     ) -> Tuple[CachedFrameRecord, Dict[str, Any]]:
         """Capture and register a fresh post-action frame with separate hwnd/title/focus flags."""
         now_ms = time.monotonic() * 1000.0
@@ -735,6 +751,7 @@ class DesktopStateTracker:
             except Exception:
                 vlm_size = None
         fg_rect, fg_dpi = get_window_rect_and_dpi(int(fg_hwnd))
+        eff_fg_pid = int(fg_pid) if int(fg_pid or 0) > 0 else get_window_pid_fast(int(fg_hwnd))
         cap_screen_rect = get_virtual_screen_rect()
         patches = (
             _extract_bbox_patches(img, elements, origin_x=ox, origin_y=oy)
@@ -754,6 +771,7 @@ class DesktopStateTracker:
             height=fh,
             origin_x=ox,
             origin_y=oy,
+            fg_pid=eff_fg_pid,
             fg_rect=fg_rect,
             fg_dpi=fg_dpi,
             screen_rect_at_capture=cap_screen_rect,

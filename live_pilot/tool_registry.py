@@ -702,6 +702,8 @@ def build_default_tool_registry(
                 "compared_model_frame": compare_first,
                 "frame_id": rec.frame_id,
                 "state_revision": rec.state_revision,
+                "fg_hwnd": int(fg_end_hwnd or 0),
+                "fg_pid": int(getattr(rec, "fg_pid", 0) or 0),
                 "fg_title": fg_end_title[:72],
                 "global_diff": global_diff,
                 "max_tile_diff": max_tile_diff,
@@ -971,14 +973,33 @@ def build_default_tool_registry(
     independent_pointer = getattr(visual_mouse, "independent", False) is True
     pointer_delivery = "post_message" if independent_pointer else "visual_sendinput"
 
+    def _safe_int_attr(obj: Any, attr: str, default: int = 0) -> int:
+        val = getattr(obj, attr, default)
+        return int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+
+    def _safe_extra_meta(vres: Any) -> Dict[str, Any]:
+        extra = getattr(vres, "extra", None)
+        if not isinstance(extra, dict):
+            return {}
+        out_m: Dict[str, Any] = {}
+        ch = extra.get("child_hwnd")
+        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
+            out_m["child_hwnd"] = int(ch)
+        cc = extra.get("child_class")
+        if isinstance(cc, str) and cc:
+            out_m["child_class"] = cc[:64]
+        return out_m
+
     def _run_visual_click_xy(x: int, y: int, *, button: str = "left", double: bool = False, label: str = "", token: Any) -> ToolResult:
         on_status(f"正在点击「{label[:12]}」" if label else "正在点击")
         vres = visual_mouse.click_at(int(x), int(y), button=button, double=double, token=token, label=label)
         partial = (getattr(vres, "partial", False) is True) or (
             isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
         )
-        if vres.ok and vres.target_hwnd and not independent_pointer:
-            _sync_target_from_hwnd(vres.target_hwnd)
+        t_hwnd = _safe_int_attr(vres, "target_hwnd", 0)
+        t_pid = _safe_int_attr(vres, "target_pid", 0)
+        if vres.ok and t_hwnd and not independent_pointer:
+            _sync_target_from_hwnd(t_hwnd)
         return ToolResult(
             vres.ok,
             vres.status,
@@ -988,7 +1009,9 @@ def build_default_tool_registry(
             data={
                 "delivery": pointer_delivery, "system_mouse_injected": not independent_pointer,
                 "xy": list(vres.xy),
-                "hwnd": vres.target_hwnd,
+                "hwnd": t_hwnd,
+                "pid": t_pid,
+                **_safe_extra_meta(vres),
                 "button": button,
                 "double": double,
                 "yielded": vres.yielded,
@@ -1073,9 +1096,11 @@ def build_default_tool_registry(
         partial = (getattr(vres, "partial", False) is True) or (
             isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
         )
-        if vres.ok and vres.target_hwnd and not independent_pointer:
-            _sync_target_from_hwnd(vres.target_hwnd)
-        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "from": [x0, y0], "to": [x1, y1], "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
+        t_hwnd = _safe_int_attr(vres, "target_hwnd", 0)
+        t_pid = _safe_int_attr(vres, "target_pid", 0)
+        if vres.ok and t_hwnd and not independent_pointer:
+            _sync_target_from_hwnd(t_hwnd)
+        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "hwnd": t_hwnd, "pid": t_pid, **_safe_extra_meta(vres), "from": [x0, y0], "to": [x1, y1], "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
 
     def _h_scroll_at(args: Dict[str, Any], token: Any) -> ToolResult:
         direction = "up" if str(args.get("direction") or "down").lower() in ("up", "上") else "down"
@@ -1101,7 +1126,9 @@ def build_default_tool_registry(
         partial = (getattr(vres, "partial", False) is True) or (
             isinstance(getattr(vres, "extra", None), dict) and vres.extra.get("partial") is True
         )
-        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "xy": list(vres.xy), "hwnd": vres.target_hwnd, "direction": direction, "notches": notches, "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
+        t_hwnd = _safe_int_attr(vres, "target_hwnd", 0)
+        t_pid = _safe_int_attr(vres, "target_pid", 0)
+        return ToolResult(vres.ok, vres.status, verified=vres.ok and not independent_pointer, side_effect=True, outcome_unknown=bool(partial), data={"delivery": pointer_delivery, "system_mouse_injected": not independent_pointer, "xy": list(vres.xy), "hwnd": t_hwnd, "pid": t_pid, **_safe_extra_meta(vres), "direction": direction, "notches": notches, "yielded": vres.yielded, "partial": partial}, error="" if vres.ok else vres.error)
 
     def _run_screen_click(kind: str, args: Dict[str, Any], token: Any) -> ToolResult:
         target = str(args["target"])
