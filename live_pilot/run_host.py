@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from .paths import IPC_DESCRIPTOR, WORK_DIR
 from .backends.icode_dive_sidecar import ICodeDiveSidecarBackend
 from .backends.race_harness import SyntheticWindowObserver
 from .host import LivePilotHost, SingleInstanceGuard
@@ -22,12 +23,12 @@ def main() -> None:
     parser.add_argument("--profile", default="default")
     parser.add_argument(
         "--descriptor",
-        default=r"E:\live-pilot-p0\runtime\host_ipc.json",
+        default=str(IPC_DESCRIPTOR),
         help="Path to write local IPC descriptor JSON",
     )
     parser.add_argument(
         "--data-dir",
-        default=r"E:\live-pilot-p0\data\host_mock",
+        default=str(WORK_DIR / "data/host_mock"),
         help="Isolated sidecar data directory (never defaults to user AppData)",
     )
     parser.add_argument("--provider", choices=["mock", "qwen", "gemini"], default="mock")

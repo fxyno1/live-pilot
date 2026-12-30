@@ -24,6 +24,7 @@ import http.server
 import io
 import json
 import os
+import tempfile
 import secrets
 import shutil
 import socketserver
@@ -42,6 +43,7 @@ if str(ROOT) not in sys.path:
 
 from PIL import Image, ImageDraw, ImageFont
 
+from live_pilot.paths import WORK_DIR, installed_exe
 from live_pilot.app_handoff import (
     WindowInfo,
     check_file_association,
@@ -691,7 +693,7 @@ def _run_stage1(args, out_dir: Path, fixture: Dict[str, Any], report: Dict[str, 
 
         # ── Scenario 3: Isolated Edge local acceptance page (launch + locate_only, NO clicks yet) ──
         _say("场景 3/3：启动隔离 Microsoft Edge 本地验收页，测试 OCR/VLM「在哪」只指路不点击…")
-        edge_exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        edge_exe = str(installed_exe("Microsoft/Edge/Application/msedge.exe"))
         before_edge = {w.hwnd for w in enumerate_work_windows(include_minimized=True)}
         edge_proc = subprocess.Popen(
             [
@@ -956,7 +958,7 @@ def _run_stage2(args, out_dir: Path, fixture: Dict[str, Any], report: Dict[str, 
 
         # ── Scenario 5: Isolated Edge real click "重排列表" + VLM click star icon ──
         _say("场景 5/6：启动隔离 Edge 本地验收页，等待授权后真实点击「重排列表」与自绘五角星图标…")
-        edge_exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        edge_exe = str(installed_exe("Microsoft/Edge/Application/msedge.exe"))
         before_edge = {w.hwnd for w in enumerate_work_windows(include_minimized=True)}
         subprocess.Popen(
             [
@@ -1103,13 +1105,13 @@ def main() -> int:
     args = parser.parse_args()
 
     ts = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = Path(args.out_dir) if args.out_dir else (Path(r"E:\live-pilot-p0\results") / f"v03_live_accept_{ts}")
+    out_dir = Path(args.out_dir) if args.out_dir else ((WORK_DIR / "results") / f"v03_live_accept_{ts}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.fixture_json and Path(args.fixture_json).is_file():
         fixture = json.loads(Path(args.fixture_json).read_text(encoding="utf-8"))
     else:
-        tmp_dir = Path(os.environ.get("TEMP", r"C:\Windows\Temp")) / f"lp_v03_live_{ts}"
+        tmp_dir = Path(tempfile.gettempdir()) / f"lp_v03_live_{ts}"
         fixture = _prepare_fixture(tmp_dir)
         (out_dir / "fixture.json").write_text(json.dumps(fixture, ensure_ascii=False, indent=2), encoding="utf-8")
 

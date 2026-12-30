@@ -32,7 +32,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m live_pilot.skydive_overlay_app
 ```
 
-建议通过上面的模块入口启动。`LivePilot.pyw` 目前引用开发机的固定解释器路径，其他电脑直接双击可能失败。基础依赖不包含模型权重和完整语音环境，可以先使用文字输入。
+也可以双击项目根目录的 `LivePilot.pyw`（需要 Windows 将 .pyw 文件关联到 Python）。传入 `--classic` 可使用经典窗口。基础依赖不包含模型权重和完整语音环境，可以先使用文字输入。
 
 ### 2. 选择决策模型
 
@@ -51,17 +51,49 @@ py -3.12 -m venv .venv
 
 - **语音活动检测**使用外部 MiniSkydive 工程的 `skydive_agent`。仓库未包含该工程。已有兼容源码时，在同一虚拟环境安装它及所需的 VAD 依赖。
 - **SenseVoice** 使用 `sherpa-onnx`，读取 `%LOCALAPPDATA%\MiniSkydive\models\sensevoice\` 中的 `model.int8.onnx` 和 `tokens.txt`。
-- **faster-whisper** 使用 `faster-whisper` 包。模型缓存位于 `LIVE_PILOT_ASR_DIR` 指定目录下的 `faster-whisper-cache`，默认根目录为 `D:\LivePilotModels`。GPU 推理还需匹配的 CUDA 运行库。
+- **faster-whisper** 使用 `faster-whisper` 包。模型缓存位于 `LIVE_PILOT_ASR_DIR` 指定目录下的 `faster-whisper-cache`，默认根目录为 `%LOCALAPPDATA%\LivePilot\models`。GPU 推理还需匹配的 CUDA 运行库。
 
-下例中的 MiniSkydive 路径需换成你自己的源码目录。环境变量需在启动应用前设置。
+运行下例时，输入本机 MiniSkydive 源码目录。环境变量需在启动应用前设置。
 
 ```powershell
 $env:LIVE_PILOT_ASR_DIR = Join-Path $env:LOCALAPPDATA 'LivePilot\models'
-.\.venv\Scripts\python.exe -m pip install -e 'C:\path\to\MiniSkydive'
+$miniSkydive = Read-Host 'MiniSkydive 源码目录'
+.\.venv\Scripts\python.exe -m pip install -e "$miniSkydive"
 .\.venv\Scripts\python.exe -m pip install sherpa-onnx silero-vad faster-whisper
 ```
 
 默认混合策略会根据本地模型和硬件选择后端。安装 Python 包不等于已经备好模型。具体检测条件见 [asr_engine.py](live_pilot/asr_engine.py)。
+
+## 路径配置
+
+移动或重新克隆项目后，在新终端中按上面的命令使用基础 Python 重新创建虚拟环境。避免复制旧环境或从另一个虚拟环境嵌套创建。源码、工具和仓库内样本相对项目根目录查找。Windows 快捷方式如指向旧位置，需要更新目标。
+
+启动器按以下顺序选择解释器，直接运行 `python -m live_pilot.skydive_overlay_app` 则使用当前 Python。
+
+1. 环境变量 `LIVE_PILOT_PYTHON`。
+2. 仓库内的 `.venv\Scripts\pythonw.exe` 或 `python.exe`。
+3. 个人路径配置里的 `LIVE_PILOT_PYTHON`。
+4. 打开启动器的 Python。
+
+其他路径优先使用同名环境变量，然后读取可选的 `%USERPROFILE%\.live_pilot\paths.json`，最后使用下表默认值。配置写绝对路径，支持 `~` 和 Windows 环境变量。只需设置有差异的项。请使用自己信任的可执行文件。
+
+| 键名 | 默认位置或用途 |
+| --- | --- |
+| `LIVE_PILOT_ASR_DIR` | `%LOCALAPPDATA%\LivePilot\models` |
+| `LIVE_PILOT_SENSEVOICE_DIR` | `%LOCALAPPDATA%\MiniSkydive\models\sensevoice` |
+| `OLLAMA_MODELS` | `%USERPROFILE%\.ollama\models`，已独立运行的 Ollama 服务需另行配置 |
+| `LIVE_PILOT_WORK_DIR` | `%USERPROFILE%\.live_pilot` 下的早期宿主数据、外部测试样本及演示结果 |
+| `LIVE_PILOT_IPC_DESCRIPTOR` | 工作目录下的 `runtime\host_ipc.json`，宿主与 MCP 共用 |
+| `LIVE_PILOT_SIDECAR` | 可选 iCode Dive 后端，默认从 Windows 安装目录查找 |
+
+例如，将模型和早期演示数据放到自己的目录，保存文件后重启应用。修改路径不会自动迁移原有数据。
+
+```json
+{
+  "LIVE_PILOT_ASR_DIR": "%LOCALAPPDATA%/LivePilot/models",
+  "LIVE_PILOT_WORK_DIR": "~/LivePilotWorkspace"
+}
+```
 
 ## 工作原理
 
@@ -100,7 +132,7 @@ flowchart LR
 .\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input
 ```
 
-部分测试依赖 Windows、本机模型或开发机目录。缺少条件时请区分跳过与通过。早期脚本可能启动真实应用或依赖指定盘符，执行前先阅读代码。不要在使用个人桌面时并行运行实机演示。
+部分测试依赖 Windows、本机模型或外部历史样本。缺少条件时请区分跳过与通过。外部基准脚本 `benchmark_0a1.py` 的路径安全测试依赖 Python 3.13+ 的 `os.path.isreserved`。早期脚本可能启动真实应用，执行前先阅读代码。不要在使用个人桌面时并行运行实机演示。
 
 仓库还保留了早期 [独立宿主](live_pilot/run_host.py) 和 [MCP 服务](live_pilot/mcp_server.py)。普通桌面使用无需单独启动这些组件。
 

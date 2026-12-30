@@ -41,6 +41,7 @@ screenshots/
 # Local settings, model credentials and session state
 .live_pilot/
 settings.json
+/paths.json
 app_index_cache.json
 credentials*.json
 secrets*.json

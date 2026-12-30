@@ -29,6 +29,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.backends.icode_dive_sidecar import ICodeDiveSidecarBackend
 from live_pilot.backends.race_harness import RaceHarnessBackend, SyntheticWindowObserver
 from live_pilot.host import LivePilotHost, SingleInstanceError, SingleInstanceGuard
@@ -59,7 +60,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
         obs = SyntheticWindowObserver()
         backend = RaceHarnessBackend(obs)
         host = LivePilotHost(backend, obs)
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             desc = Path(tmp) / "host_ipc.json"
             server = HostIPCServer(host, desc)
             server.start()
@@ -76,7 +77,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
                     "--client-name",
                     "gbk_client",
                 ],
-                cwd=r"E:\live-pilot",
+                cwd=REPO_ROOT,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -173,7 +174,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
     # 3. P0-1b: Updating task while paused must NOT push live.text to backend until resumed
     def test_03_p0_1b_update_while_paused_defers_backend_sync_until_resume(self) -> None:
         host, _b, _o, tid = self._setup_host()
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             sidecar = ICodeDiveSidecarBackend(Path(tmp))
             sidecar._callbacks = host._callbacks
             sidecar._task_id = tid
@@ -300,7 +301,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
     # 7. P0-4: Real sidecar late events from old session/generation must be dropped
     def test_07_p0_4_sidecar_late_events_from_old_session_dropped(self) -> None:
         host, _b, _o, tid = self._setup_host()
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             sidecar = ICodeDiveSidecarBackend(Path(tmp))
             sidecar.ready_event.set()
             sidecar._callbacks = host._callbacks
@@ -403,7 +404,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
         self.assertNotIn("idempotent_replay", busy_other)
 
         # Non-owner client_b cannot update, pause, or cancel client_a's task (also verified over IPC!)
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             desc = Path(tmp) / "host_ipc.json"
             srv = HostIPCServer(host, desc)
             srv.start()
@@ -538,7 +539,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
         # Verify run_host CLI rejects real windows bridge in Phase 0B
         proc = subprocess.run(
             [sys.executable, "-m", "live_pilot.run_host", "--bridge", "windows"],
-            cwd=r"E:\live-pilot",
+            cwd=REPO_ROOT,
             capture_output=True,
             text=True,
         )
@@ -699,7 +700,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
 
     # 17. Codex 0B.1 Re-review #1a: Emergency stop during update_task MUST prevent old update from starting session/sending text
     def test_17_update_interleaved_with_emergency_stop_emits_no_stale_commands(self) -> None:
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs = SyntheticWindowObserver()
             b = ICodeDiveSidecarBackend(Path(tmp))
             b._spawn = lambda policy: 1  # type: ignore[method-assign]
@@ -747,7 +748,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
     # 18. Codex 0B.1 Re-review #1b: Update interleaved with cancel AND two consecutive updates (rev2 must not overwrite rev3)
     def test_18_update_vs_cancel_and_double_update_never_overwrites_newer_revision(self) -> None:
         # Part A: update vs cancel
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs = SyntheticWindowObserver()
             b = ICodeDiveSidecarBackend(Path(tmp))
             b._spawn = lambda policy: 1  # type: ignore[method-assign]
@@ -781,7 +782,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
             self.assertEqual(rpc_log, [], f"Stale update leaked RPCs after cancel: {rpc_log}")
 
         # Part B: Two consecutive updates (rev2 stalled in interrupt, rev3 commits -> rev2 must NOT overwrite rev3!)
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs2 = SyntheticWindowObserver()
             b2 = ICodeDiveSidecarBackend(Path(tmp))
             b2._spawn = lambda policy: 1  # type: ignore[method-assign]
@@ -828,7 +829,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
 
     # 19. Codex 0B.1 Re-review #2: Pause -> Resume rotates session, rejects late pre-pause done, and sends continuation without repeating finished actions
     def test_19_pause_then_resume_rotates_session_drops_old_done_and_continues_remaining(self) -> None:
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs = SyntheticWindowObserver()
             b = ICodeDiveSidecarBackend(Path(tmp))
             b._spawn = lambda policy: 1  # type: ignore[method-assign]
@@ -891,7 +892,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
 
     # 20. Pause -> update while paused -> resume sends updated goal ONCE (no double live.text!)
     def test_20_pause_update_then_resume_sends_single_live_text_and_isolates_old_session(self) -> None:
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs = SyntheticWindowObserver()
             b = ICodeDiveSidecarBackend(Path(tmp))
             b._spawn = lambda policy: 1  # type: ignore[method-assign]
@@ -971,7 +972,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
             def poll(self) -> None:
                 return None
 
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs = SyntheticWindowObserver()
             b = ICodeDiveSidecarBackend(Path(tmp))
             written: list[dict] = []
@@ -1011,7 +1012,7 @@ class TestPhase0B1CodexRepros(unittest.TestCase):
             )
 
         # Part B: Waiting for live.text RPC reply MUST happen OUTSIDE self._lock (emergency_stop returns immediately!)
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             obs2 = SyntheticWindowObserver()
             b2 = ICodeDiveSidecarBackend(Path(tmp))
             hold_reply = threading.Event()

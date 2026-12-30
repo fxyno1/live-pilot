@@ -24,6 +24,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.app_handoff import WindowInfo, classify_app, get_process_image_info, resolve_open_window
 from live_pilot.assistant_app import App
 from live_pilot.assistant_local import (
@@ -680,7 +681,7 @@ class Scenario3DecoupledUiaAndSafetyTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows only")
     def test_ps1_syntax_and_hidden_window_binding_check(self):
-        ps_path = Path("E:/live-pilot/live_pilot/explorer_uia_worker.ps1")
+        ps_path = REPO_ROOT / "live_pilot/explorer_uia_worker.ps1"
         cmd = (
             "$errs=$null;$toks=$null;"
             f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps_path}',[ref]$toks,[ref]$errs);"

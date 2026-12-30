@@ -6,7 +6,7 @@ Evaluates LocalGroundingServer over real OpenAI-compatible HTTP on 3 UI categori
   3. Synthetic icon-only toolbar (ZERO text: red X, blue play triangle, green checkmark, yellow star)
      -> Tier 1 misses -> Tier 2 local Ollama qwen3-vl:4b on RTX 4060!
 
-Outputs real measured latencies & hit accuracy to E:\\live-pilot-p0\\results\\local_grounder_bench.json.
+Outputs real measured latencies & hit accuracy to the configured results directory.
 """
 
 from __future__ import annotations
@@ -24,13 +24,14 @@ from typing import Any, Dict, List, Tuple
 
 from PIL import Image, ImageDraw
 
-sys.path.insert(0, r"E:\live-pilot")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from live_pilot.paths import WORK_DIR
 from live_pilot.grounding import LocalFastGrounder, LocalGroundingServer
 
-DRAFT_FRAME = Path(r"E:\live-pilot-p0\data\g1_default_250ms\runs\live-live_1-1797767457662\frames\f_1.jpg")
-CANVAS_FRAME = Path(r"E:\live-pilot-p0\data\g1_default_250ms\runs\live-live_1-1797767569110\frames\f_1.jpg")
-RUN_DIR = Path(r"E:\live-pilot-p0\results") / f"local_grounder_{uuid.uuid4().hex[:10]}"
+DRAFT_FRAME = WORK_DIR / "data/g1_default_250ms/runs/live-live_1-1797767457662/frames/f_1.jpg"
+CANVAS_FRAME = WORK_DIR / "data/g1_default_250ms/runs/live-live_1-1797767569110/frames/f_1.jpg"
+RUN_DIR = (WORK_DIR / "results") / f"local_grounder_{uuid.uuid4().hex[:10]}"
 OUT_PATH = RUN_DIR / "local_grounder_bench.json"
 ICON_IMG_PATH = RUN_DIR / "synthetic_icons_zero_text.jpg"
 

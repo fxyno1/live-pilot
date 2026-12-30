@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO
 
+from .paths import IPC_DESCRIPTOR
 from .ipc import HostIPCClient
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -237,7 +238,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Live Pilot thin MCP stdio adapter")
     parser.add_argument(
         "--descriptor",
-        default=os.environ.get("LIVE_PILOT_IPC_DESCRIPTOR", r"E:\live-pilot-p0\runtime\host_ipc.json"),
+        default=str(IPC_DESCRIPTOR),
         help="Path to single-instance LivePilotHost IPC descriptor JSON",
     )
     parser.add_argument("--client-name", default="mcp-client")

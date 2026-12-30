@@ -8,6 +8,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
+from live_pilot.paths import WORK_DIR
 from live_pilot.grounding import (
     LocalFastGrounder,
     LocalGroundingServer,
@@ -15,8 +16,8 @@ from live_pilot.grounding import (
     match_query_to_ocr_lines,
 )
 
-DRAFT_FRAME = Path(r"E:\live-pilot-p0\data\g1_default_250ms\runs\live-live_1-1797767457662\frames\f_1.jpg")
-CANVAS_FRAME = Path(r"E:\live-pilot-p0\data\g1_default_250ms\runs\live-live_1-1797767569110\frames\f_1.jpg")
+DRAFT_FRAME = WORK_DIR / "data/g1_default_250ms/runs/live-live_1-1797767457662/frames/f_1.jpg"
+CANVAS_FRAME = WORK_DIR / "data/g1_default_250ms/runs/live-live_1-1797767569110/frames/f_1.jpg"
 
 
 def _build_sidecar_openai_request(query: str, image_bytes: bytes, w: int = 924, h: int = 707) -> dict:

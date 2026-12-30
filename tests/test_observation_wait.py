@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import io
+import os
 import threading
 import time
 import unittest
@@ -61,7 +62,7 @@ def _render_synthetic_jpeg(
     loading: bool = False,
 ) -> bytes:
     w, h = 960, 540
-    font = ImageFont.truetype("C:/Windows/Fonts/msyh.ttc", 26)
+    font = ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", "msyh.ttc"), 26)
     im = Image.new("RGB", (w, h), "#edf2f9")
     d = ImageDraw.Draw(im)
     d.text((64, 65), "草稿列表" + ("   已刷新" if refreshed else ""), font=font, fill="#193155", anchor="lm")

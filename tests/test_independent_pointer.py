@@ -21,6 +21,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from live_pilot.paths import ROOT as REPO_ROOT, installed_exe
 from live_pilot.assistant_local import Action, Cancelled, Gate
 from live_pilot.assistant_windows import Target
 from live_pilot.independent_input import (
@@ -126,7 +127,7 @@ def _make_frame(hwnd=100, pid=42, rect=(100, 100, 900, 700), dpi=144, fg=100, fo
 
 class StaticNoSystemMouseTests(unittest.TestCase):
     def test_formal_path_contains_no_system_mouse_injection(self):
-        base = Path("E:/live-pilot/live_pilot")
+        base = REPO_ROOT / "live_pilot"
         forbidden_tokens = {
             "SetCursorPos",
             "mouse_event",
@@ -173,7 +174,7 @@ class StaticNoSystemMouseTests(unittest.TestCase):
             drv.send_inputs([bad_ev])
 
         # Launcher defaults to skydive_overlay_app.main and keeps --classic -> assistant_app.main; both paths are verified above.
-        launcher = Path("E:/live-pilot/LivePilot.pyw").read_text(encoding="utf-8")
+        launcher = (REPO_ROOT / "LivePilot.pyw").read_text(encoding="utf-8")
         self.assertIn("from live_pilot.skydive_overlay_app import main", launcher)
         self.assertIn("from live_pilot.assistant_app import main", launcher)
 
@@ -503,13 +504,8 @@ class _LocalTestPageHandler(http.server.BaseHTTPRequestHandler):
 
 
 def _find_chrome() -> str | None:
-    for p in (
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ):
-        if Path(p).is_file():
-            return p
-    return None
+    chrome = installed_exe("Google/Chrome/Application/chrome.exe")
+    return str(chrome) if chrome.is_file() else None
 
 
 @unittest.skipUnless(_find_chrome(), "Local Chrome not installed")

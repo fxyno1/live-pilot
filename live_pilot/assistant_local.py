@@ -16,6 +16,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .paths import ollama_models
 from .doc_actions import normalize_spoken_filename, parse_choice_index
 
 MODEL = "qwen3-vl:4b"
@@ -667,7 +668,7 @@ class LocalModel:
                 s.bind(("127.0.0.1", 0))
                 self.port = s.getsockname()[1]
             env = dict(os.environ, OLLAMA_HOST=f"127.0.0.1:{self.port}",
-                       OLLAMA_MODELS="D:/Ollama/models", OLLAMA_NO_CLOUD="1",
+                       OLLAMA_MODELS=str(ollama_models()), OLLAMA_NO_CLOUD="1",
                        OLLAMA_NOPRUNE="1", OLLAMA_KEEP_ALIVE="15m", OLLAMA_NUM_PARALLEL="1")
             exe = shutil.which("ollama") or str(Path(os.environ["LOCALAPPDATA"])/"Programs/Ollama/ollama.exe")
             self.proc = subprocess.Popen([exe, "serve"], env=env, creationflags=subprocess.CREATE_NO_WINDOW,

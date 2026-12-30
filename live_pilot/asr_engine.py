@@ -29,15 +29,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .paths import LOCAL, configured_path
 from .assistant_local import MicVad
 
-DEFAULT_MODELS_DIR = Path(os.environ.get("LIVE_PILOT_ASR_DIR", r"D:\LivePilotModels"))
+DEFAULT_MODELS_DIR = configured_path("LIVE_PILOT_ASR_DIR", LOCAL / "LivePilot/models")
 DEFAULT_FASTER_WHISPER_CACHE = DEFAULT_MODELS_DIR / "faster-whisper-cache"
-DEFAULT_SENSEVOICE_DIR = (
-    Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    / "MiniSkydive"
-    / "models"
-    / "sensevoice"
+DEFAULT_SENSEVOICE_DIR = configured_path(
+    "LIVE_PILOT_SENSEVOICE_DIR", LOCAL / "MiniSkydive/models/sensevoice"
 )
 
 _CUDA_DLLS_REGISTERED = False

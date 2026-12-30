@@ -1,6 +1,6 @@
 """
 Assertion-based regression tests covering EVERY P0/P1 finding from Codex Phase 1A/1B review
-(`E:/live-pilot-p0/results/codex_phase1ab_review_20261222_143607/probes.py`).
+(`results/codex_phase1ab_review_20261222_143607/probes.py`).
 """
 
 from __future__ import annotations

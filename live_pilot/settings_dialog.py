@@ -116,7 +116,7 @@ class SettingsDialog:
 
         # Local Ollama panel
         self.ollama_frame = tk.Frame(self.win, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
-        tk.Label(self.ollama_frame, text="本地模型（扫描 D:/Ollama/models）", bg=CARD_BG, fg=MUTED, font=(FONT, 9), anchor="w").pack(fill="x", padx=sp(12), pady=(sp(10), sp(4)))
+        tk.Label(self.ollama_frame, text="本地模型（Ollama 模型目录）", bg=CARD_BG, fg=MUTED, font=(FONT, 9), anchor="w").pack(fill="x", padx=sp(12), pady=(sp(10), sp(4)))
         local_models = list_local_ollama_models()
         style = ttk.Style(self.win)
         style.configure("LP.TCombobox", fieldbackground=INPUT_BG, background=INPUT_BG, foreground=FG)

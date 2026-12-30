@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from live_pilot.paths import WORK_DIR
 from live_pilot.backends.local_executor import LocalActionRequest, LocalStepExecutor
 from live_pilot.grounding import LocalFastGrounder
 from live_pilot.observation_wait import ObservationHub, WaitStatus, extract_ocr_signals
@@ -25,7 +26,7 @@ from live_pilot.observers.pure_visual_pilot import detect_pilot_selected_row_blu
 from live_pilot.protocol import ActionStage, TaskVersion
 from live_pilot.step_runner import LocalStepRunner, StepSpec
 
-V2_DIR = Path(r"E:\live-pilot-p0\results\phase1c1_v2_20261222")
+V2_DIR = WORK_DIR / "results/phase1c1_v2_20261222"
 
 
 def _line(text: str, x: float, y: float, w: float = 200.0, h: float = 30.0) -> Dict[str, Any]:

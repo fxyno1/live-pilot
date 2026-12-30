@@ -3,7 +3,7 @@ Phase 0C Interactive Live Demo:
 Launches:
   1. PilotTest synthetic target window (left side)
   2. Single-instance LivePilotHost with Win32PilotWindowObserver + DoubleEscEmergencyListener
-     + real iCode Dive sidecar (isolated --data-dir under E:\\live-pilot-p0\\data\\phase0c_demo)
+     + real iCode Dive sidecar (isolated --data-dir under the configured work directory)
   3. MinimalApprovalWindow + DSH/Codex real thin MCP stdio subprocess trigger panel (right side)
 
 Reads API key ONLY from env ICODE_DIVE_LIVE_API_KEY (never persisted or printed).
@@ -24,8 +24,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-sys.path.insert(0, r"E:\live-pilot")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from live_pilot.paths import ROOT as REPO_ROOT, WORK_DIR
 from live_pilot.backends.icode_dive_sidecar import ICodeDiveSidecarBackend
 from live_pilot.grounding import LocalFastGrounder, LocalGroundingServer
 from live_pilot.host import LivePilotHost, SingleInstanceGuard
@@ -34,11 +35,11 @@ from live_pilot.observers.win32_pilot_observer import Win32PilotWindowObserver
 from live_pilot.safety import DoubleEscEmergencyListener
 from live_pilot.ui.approval_window import MinimalApprovalWindow
 
-PILOT_SCRIPT = Path(r"E:\live-pilot-p0\pilot_test_window.py")
+PILOT_SCRIPT = WORK_DIR / "pilot_test_window.py"
 PILOT_PORT = 18766
-RUNTIME_DESC = Path(r"E:\live-pilot-p0\runtime\phase0c_ipc.json")
-DATA_DIR = Path(r"E:\live-pilot-p0\data\phase0c_demo")
-LOG_PATH = Path(r"E:\live-pilot-p0\results\phase0c_demo_log.jsonl")
+RUNTIME_DESC = WORK_DIR / "runtime/phase0c_ipc.json"
+DATA_DIR = WORK_DIR / "data/phase0c_demo"
+LOG_PATH = WORK_DIR / "results/phase0c_demo_log.jsonl"
 
 
 class ThinMCPClient:
@@ -56,7 +57,7 @@ class ThinMCPClient:
                 "--client-name",
                 client_name,
             ],
-            cwd=r"E:\live-pilot",
+            cwd=REPO_ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

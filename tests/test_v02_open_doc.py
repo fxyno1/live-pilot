@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.assistant_local import Action, Cancelled, Gate, LocalModel, direct_action, validate_plan
 from live_pilot.assistant_windows import BackgroundWindowActions, Target
 from live_pilot.doc_actions import (
@@ -268,7 +269,7 @@ class BackgroundExecutorTests(unittest.TestCase):
         ), gate
 
     def test_background_executor_source_never_calls_sendinput_or_setforeground(self):
-        src = Path("E:/live-pilot/live_pilot/assistant_windows.py").read_text(encoding="utf-8")
+        src = (REPO_ROOT / "live_pilot/assistant_windows.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BackgroundWindowActions")
         forbidden = {"SendInput", "SetCursorPos", "SetForegroundWindow", "send", "bring"}

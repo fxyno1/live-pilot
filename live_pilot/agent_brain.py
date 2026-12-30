@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .paths import ollama_models
 from .app_index import AppIndex, get_foreground_focus_info
 from .assistant_local import Cancelled, ModelSocket, StreamGuard, check
 from .conversation_state import ConversationStateManager, is_underspecified_utterance
@@ -322,7 +323,7 @@ class OllamaBrainClient:
             env = dict(
                 os.environ,
                 OLLAMA_HOST=f"127.0.0.1:{self.port}",
-                OLLAMA_MODELS=os.environ.get("OLLAMA_MODELS", "D:/Ollama/models"),
+                OLLAMA_MODELS=str(ollama_models()),
                 OLLAMA_NO_CLOUD="1",
                 OLLAMA_NOPRUNE="1",
                 OLLAMA_KEEP_ALIVE="15m",

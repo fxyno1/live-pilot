@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .paths import ollama_models
 from .agent_brain import DEFAULT_BRAIN_MODEL
 from .assistant_local import Cancelled, check
 
@@ -122,7 +123,7 @@ class BrainSettings:
 
 def list_local_ollama_models(models_dir: Optional[str] = None) -> List[str]:
     """Scan local Ollama manifests without spawning an Ollama server."""
-    root = Path(models_dir or os.environ.get("OLLAMA_MODELS", "D:/Ollama/models")) / "manifests"
+    root = Path(models_dir or ollama_models()) / "manifests"
     found: List[str] = []
     if root.is_dir():
         for p in root.rglob("*"):

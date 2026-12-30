@@ -26,8 +26,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
-sys.path.insert(0, r"E:\live-pilot")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from live_pilot.paths import ROOT as REPO_ROOT, WORK_DIR
 from live_pilot.backends.icode_dive_sidecar import ICodeDiveSidecarBackend
 from live_pilot.backends.race_harness import SyntheticWindowObserver
 from live_pilot.grounding import LocalFastGrounder, LocalGroundingServer
@@ -42,7 +43,7 @@ class MCPClientProc:
         env["PYTHONUTF8"] = "0"
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "live_pilot.mcp_server", "--descriptor", str(descriptor), "--client-name", name],
-            cwd=r"E:\live-pilot",
+            cwd=REPO_ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -89,7 +90,7 @@ def main() -> None:
         if not ok:
             raise AssertionError(f"Check failed: {name} -> {detail}")
 
-    with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
         desc = tmp_p / "auto_verify_ipc.json"
         data_dir = tmp_p / "sidecar_data"
@@ -187,7 +188,7 @@ def main() -> None:
 
         _rec("ipc_descriptor_cleaned_up", not desc.exists(), {"descriptor_exists": desc.exists()})
 
-    out_path = Path(r"E:\live-pilot-p0\results") / f"phase0c_auto_verify_{uuid.uuid4().hex[:10]}.json"
+    out_path = (WORK_DIR / "results") / f"phase0c_auto_verify_{uuid.uuid4().hex[:10]}.json"
     out_path.parent.mkdir(exist_ok=True, parents=True)
     with out_path.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, indent=2)

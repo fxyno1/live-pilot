@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List
 
+from live_pilot.paths import WORK_DIR
 from live_pilot.backends.local_executor import LocalActionRequest, LocalStepExecutor
 from live_pilot.observation_wait import ObservationHub, WaitStatus
 from live_pilot.observers.pure_visual_pilot import client_point_to_screen, detect_pilot_selected_row_blue
@@ -304,7 +305,7 @@ class TestPhase1C1CodexFollowup(unittest.TestCase):
         self.assertEqual((px, py), (108, 118))
         self.assertEqual(client_point_to_screen((180, 90, 1140, 850), px, py), (288, 208))
 
-        jpg_path = Path(r"E:\live-pilot-p0\results\phase1c1_readonly_20261222\selected_201.jpg")
+        jpg_path = WORK_DIR / "results/phase1c1_readonly_20261222/selected_201.jpg"
         if jpg_path.exists():
             ev = detect_pilot_selected_row_blue(jpg_path.read_bytes())
             self.assertEqual(ev["blue_selected_row_1based"], 4, ev)

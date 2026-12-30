@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from live_pilot.paths import WORK_DIR
 from live_pilot.grounding import LocalFastGrounder
 from live_pilot.observation_wait import ObservationHub, WaitStatus
 from live_pilot.observers.pure_visual_pilot import detect_pilot_selected_row_blue
@@ -26,7 +27,7 @@ from live_pilot.phase1c2_controller import ControlledMouseSession, NamedDesktopM
 from live_pilot.protocol import ActionStage
 from live_pilot.safety import DoubleEscEmergencyListener
 
-V2_DIR = Path(r"E:\live-pilot-p0\results\phase1c1_v2_20261222")
+V2_DIR = WORK_DIR / "results/phase1c1_v2_20261222"
 BASE_RECT = (191, 135, 1151, 895)
 MOVED_RECT = (491, 235, 1451, 995)
 RESIZED_RECT = (191, 135, 1251, 955)

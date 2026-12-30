@@ -39,6 +39,7 @@ if str(ROOT) not in sys.path:
 
 from PIL import Image, ImageDraw
 
+from live_pilot.paths import WORK_DIR, installed_exe
 from live_pilot.app_handoff import check_file_association
 from live_pilot.assistant_local import Action, Cancelled, Gate, LocalModel, Speech, instruction
 from live_pilot.assistant_windows import Target, read_label
@@ -272,7 +273,7 @@ def _test_browser_headless_visual_and_vlm(
     use_vlm: bool = True,
 ) -> Dict[str, Any]:
     """Render real HTML in headless Microsoft Edge and test WinRT OCR + Local Qwen3-VL 4B visual grounding."""
-    edge_exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    edge_exe = str(installed_exe("Microsoft/Edge/Application/msedge.exe"))
     if not Path(edge_exe).is_file():
         return {"ok": False, "skipped": True, "reason": "msedge_not_found"}
 
@@ -418,7 +419,7 @@ def _test_browser_headless_visual_and_vlm(
                 ann = im.copy()
                 d = ImageDraw.Draw(ann)
                 try:
-                    font = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 14)
+                    font = ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", "msyh.ttc"), 14)
                 except Exception:
                     font = ImageFont.load_default()
                 if submit_pt:
@@ -634,7 +635,7 @@ def main() -> int:
     args = parser.parse_args()
 
     ts = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = Path(r"E:\live-pilot-p0\results") / f"v03_rehearsal_{ts}"
+    out_dir = (WORK_DIR / "results") / f"v03_rehearsal_{ts}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     grounder = LocalFastGrounder()

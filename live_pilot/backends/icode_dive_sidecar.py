@@ -1,6 +1,6 @@
 """
 Backend A: iCode Dive Sidecar Adapter (Level 2 capability, Phase 0B.1 hardened)
-- Wraps untouched original D:\\iCode Dive\\resources\\sidecar\\icode-dive-sidecar.exe
+- Uses the configured iCode Dive sidecar executable
 - Binds every reader thread and session to immutable (proc_generation, session_id, task_id, revision)
 - Rotates session on update_task so late events from pre-update turns are deterministically isolated & dropped
 - Exposes is_callback_thread() and is_active() so terminal teardown never deadlocks on stdout reader thread
@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..paths import configured_path, installed_exe
 from ..backend import (
     BackendCapability,
     ExecutionBackend,
@@ -23,7 +24,9 @@ from ..backend import (
     HostEventCallbacks,
 )
 
-DEFAULT_SIDECAR_EXE = Path(r"D:\iCode Dive\resources\sidecar\icode-dive-sidecar.exe")
+DEFAULT_SIDECAR_EXE = configured_path(
+    "LIVE_PILOT_SIDECAR", installed_exe("iCode Dive/resources/sidecar/icode-dive-sidecar.exe")
+)
 
 
 class ICodeDiveSidecarBackend(ExecutionBackend):

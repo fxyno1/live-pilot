@@ -9,11 +9,14 @@ from unittest.mock import Mock, patch
 from live_pilot.backends.race_harness import RaceHarnessBackend, SyntheticWindowObserver
 from live_pilot.grounding import LocalFastGrounder
 from live_pilot.host import LivePilotHost
+from live_pilot.paths import WORK_DIR
 from scripts.phase0c_demo import _local_button
 
-spec = importlib.util.spec_from_file_location("benchmark", Path(__file__).resolve().parents[2] / "live-pilot-p0/benchmark_0a1.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
+BENCH_PATH = WORK_DIR / "benchmark_0a1.py"
+if BENCH_PATH.is_file():
+    spec = importlib.util.spec_from_file_location("benchmark", BENCH_PATH)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
 
 
 class GroundingReplies(unittest.TestCase):
@@ -89,6 +92,7 @@ class DemoButtons(unittest.TestCase):
         self.assertEqual(log.call_args.args[1]["error"], "approval_not_found")
 
 
+@unittest.skipUnless(BENCH_PATH.is_file(), "External benchmark_0a1.py not installed")
 class BenchmarkSafety(unittest.TestCase):
     def test_reset_retry_and_reject_stale_state(self):
         spec = {"mode": "draft_list", "seed": 101}

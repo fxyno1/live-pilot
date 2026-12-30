@@ -17,7 +17,7 @@ from live_pilot.ipc import HostIPCClient, HostIPCServer
 class TestICodeDiveOfflineIntegration(unittest.TestCase):
     def test_full_offline_mock_lifecycle_via_single_host_and_ipc(self) -> None:
         obs = SyntheticWindowObserver()
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "sidecar_mock_data"
             desc = Path(tmp) / "host_ipc.json"
             backend = ICodeDiveSidecarBackend(
@@ -80,7 +80,7 @@ class TestICodeDiveOfflineIntegration(unittest.TestCase):
 
     def test_real_sidecar_pause_resume_rotates_session_id_and_drops_old_done(self) -> None:
         obs = SyntheticWindowObserver()
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "sidecar_pr_data"
             backend = ICodeDiveSidecarBackend(
                 data_dir=data_dir,

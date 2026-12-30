@@ -26,6 +26,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.agent_brain import AgentBrain
 from live_pilot.app_handoff import WindowInfo
 from live_pilot.app_index import AppIndex, InstalledAppEntry, norm_key
@@ -155,7 +156,7 @@ class VoiceAndAudioV068Tests(unittest.TestCase):
         self.assertEqual(res_fb.backend, "sensevoice_fallback")
 
     def test_local_voice_samples_normal_and_quiet_decode_sensevoice(self):
-        samples_dir = Path(r"E:\live-pilot\live_pilot\voice_samples")
+        samples_dir = REPO_ROOT / "live_pilot/voice_samples"
         wav2 = samples_dir / "2.wav"
         if not wav2.is_file() or "sensevoice" not in available_asr_backends():
             self.skipTest("Local voice_samples or sensevoice not present")

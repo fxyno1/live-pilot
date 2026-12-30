@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.backends.race_harness import RaceHarnessBackend, SyntheticWindowObserver
 from live_pilot.host import LivePilotHost, SingleInstanceError, SingleInstanceGuard
 from live_pilot.ipc import HostIPCClient, HostIPCServer
@@ -29,7 +30,7 @@ class MCPSubprocessClient:
                 "--client-name",
                 client_name,
             ],
-            cwd=r"E:\live-pilot",
+            cwd=REPO_ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -117,7 +118,7 @@ class TestStateMachineAndIPC(unittest.TestCase):
         obs = SyntheticWindowObserver()
         backend = RaceHarnessBackend(obs)
         host = LivePilotHost(backend, obs)
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             desc = Path(tmp) / "host_ipc.json"
             server = HostIPCServer(host, desc)
             server.start()
@@ -145,7 +146,7 @@ class TestStateMachineAndIPC(unittest.TestCase):
         backend = RaceHarnessBackend(obs)
         host = LivePilotHost(backend, obs)
 
-        with tempfile.TemporaryDirectory(dir=r"E:\live-pilot-p0") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             desc = Path(tmp) / "host_ipc.json"
             server = HostIPCServer(host, desc)
             server.start()

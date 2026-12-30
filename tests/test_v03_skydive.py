@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.app_handoff import WindowInfo, launch_associated_app_and_bind
 from live_pilot.assistant_local import Action, Cancelled, Gate, LocalModel, direct_action, instruction, validate_plan
 from live_pilot.assistant_windows import Target
@@ -39,7 +40,7 @@ class ArchitectureInvariantsTests(unittest.TestCase):
     def test_app_never_wires_legacy_window_actions_or_raw_sendinput(self):
         forbidden = {"WindowActions", "SendInput", "SetCursorPos", "SetForegroundWindow", "mouse_event", "keybd_event"}
         for fn in ("assistant_app.py", "skydive_overlay_app.py", "screen_agent.py"):
-            src = (Path("E:/live-pilot/live_pilot") / fn).read_text(encoding="utf-8")
+            src = ((REPO_ROOT / "live_pilot") / fn).read_text(encoding="utf-8")
             tree = ast.parse(src)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Name):
@@ -64,7 +65,7 @@ class ArchitectureInvariantsTests(unittest.TestCase):
         ]
         hits = []
         for fn in v03_files:
-            p = Path("E:/live-pilot/live_pilot") / fn
+            p = (REPO_ROOT / "live_pilot") / fn
             tree = ast.parse(p.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == "SendInput":

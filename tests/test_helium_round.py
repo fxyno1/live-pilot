@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from live_pilot.paths import ROOT as REPO_ROOT
 from live_pilot.agent_brain import AgentBrain, AgentTurnTrace, prune_history_images
 from live_pilot.app_index import AppIndex, InstalledAppEntry
 from live_pilot.asr_engine import LocalASREngine
@@ -316,7 +317,7 @@ class HeliumVoiceCloudAndTelemetryTests(unittest.TestCase):
         self.assertNotIn("SUPERSECRET", c._sanitize_error(raw)[:160])
 
     def test_analyze_logs_dedup_tool_and_turn_end(self):
-        sys.path.insert(0, r"E:\live-pilot\tools")
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
         import analyze_logs
         events = [
             {"ts": "2026-12-28T00:00:00.000", "session_id": "s1", "turn_id": "t1", "event": "user_input", "data": {"utterance": "u"}},
@@ -398,7 +399,7 @@ class HeliumMouseSafetyAndOverlayTests(unittest.TestCase):
             recent_actions_getter=lambda: [],
         )
         self.assertTrue(reg.get("switch_window").side_effect)
-        src = Path(r"E:\live-pilot\live_pilot\skydive_overlay_app.py").read_text("utf-8")
+        src = (REPO_ROOT / "live_pilot/skydive_overlay_app.py").read_text("utf-8")
         self.assertNotIn("阿梓喵", src)
 
     def test_submit_preserves_mid_sentence_correction_and_stops_pure_stop(self):

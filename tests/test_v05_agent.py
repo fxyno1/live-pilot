@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+from live_pilot.paths import ROOT as REPO_ROOT, WORK_DIR
 from live_pilot.agent_brain import AgentBrain, OllamaBrainClient
 from live_pilot.app_handoff import WindowInfo
 from live_pilot.app_index import AppIndex, InstalledAppEntry
@@ -1034,7 +1035,7 @@ class P0SpeedAndStateProtocolTests(unittest.TestCase):
 
     def test_p4_analyze_logs_summarizes_new_p0_metrics(self):
         import importlib.util
-        spec = importlib.util.spec_from_file_location("analyze_logs", r"E:\live-pilot\tools\analyze_logs.py")
+        spec = importlib.util.spec_from_file_location("analyze_logs", str(REPO_ROOT / "tools/analyze_logs.py"))
         mod = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(mod)
@@ -1466,8 +1467,9 @@ class P06RegressionTests(unittest.TestCase):
         from live_pilot.desktop_state import DesktopStateTracker
         from live_pilot.screen_agent import ScreenFrame
 
-        log_path = Path(r"E:\live-pilot-p0\results\p05_20261227_r2\warm_dis_2\live-pilot-2026-12-27.jsonl")
-        self.assertTrue(log_path.exists())
+        log_path = WORK_DIR / "results/p05_20261227_r2/warm_dis_2/live-pilot-2026-12-27.jsonl"
+        if not log_path.is_file():
+            self.skipTest("External warm_dis_2 replay log not installed")
         evs = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         # Extract the exact (300, 125) click streak from warm_dis_2
         streak = [
@@ -1746,7 +1748,7 @@ class MasterP07ToP4Tests(unittest.TestCase):
 
     def test_p4_deduplicates_model_calls_by_request_id(self):
         import importlib.util
-        spec = importlib.util.spec_from_file_location("analyze_logs", r"E:\live-pilot\tools\analyze_logs.py")
+        spec = importlib.util.spec_from_file_location("analyze_logs", str(REPO_ROOT / "tools/analyze_logs.py"))
         mod = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(mod)
@@ -1772,7 +1774,7 @@ class P08ReviewFixRegressionTests(unittest.TestCase):
 
     def test_p4_cross_turn_same_request_id_not_collapsed(self):
         import importlib.util
-        spec = importlib.util.spec_from_file_location("analyze_logs", r"E:\live-pilot\tools\analyze_logs.py")
+        spec = importlib.util.spec_from_file_location("analyze_logs", str(REPO_ROOT / "tools/analyze_logs.py"))
         mod = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(mod)
