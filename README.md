@@ -8,7 +8,7 @@
 
 **v0.6.8 · Windows · Python 3.12 · 实验性项目**
 
-[快速开始](#快速开始) · [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [许可证](#许可证)
+[快速开始](#快速开始) · [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 
 ## 可以试试
 
@@ -141,6 +141,12 @@ flowchart LR
 仓库还保留了早期 [独立宿主](live_pilot/run_host.py) 和 [MCP 服务](live_pilot/mcp_server.py)。普通桌面使用无需单独启动这些组件。
 
 提交前运行 `git status --short` 和 `git diff --cached`，只暂存需要公开的文件。报告问题时请附系统版本、模型类型、复现步骤和脱敏后的错误提示。
+
+## 致谢
+
+感谢 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 的作者和贡献者。Live Pilot 的 Windows 透明浮层、悬浮操作栏和字幕显示参考了 MiniSkydive 的设计与部分实现。语音活动检测和经典语音识别路径还会调用其 `skydive_agent` 包。
+
+MiniSkydive 采用 Apache License 2.0。具体参考文件、改动和依赖关系见[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ## 许可证
 

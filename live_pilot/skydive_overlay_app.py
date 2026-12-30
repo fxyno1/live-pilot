@@ -1,3 +1,7 @@
+# Portions of the Windows overlay are adapted from MiG-NJU/MiniSkydive
+# (windows/miniskydive_win.py, Apache-2.0). Live Pilot contributors modified
+# the overlay to render an independent pointer and integrate task feedback.
+# See THIRD_PARTY_NOTICES.md for the upstream reference and LICENSE for terms.
 """
 Skydive-style full-screen transparent overlay & floating companion bar for Live Pilot.
 

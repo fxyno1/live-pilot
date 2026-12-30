@@ -8,7 +8,7 @@ Control your Windows desktop by voice or text. Live Pilot inspects open windows 
 
 **v0.6.8 · Windows · Python 3.12 · Experimental**
 
-[Quick start](#quick-start) · [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [License](#license)
+[Quick start](#quick-start) · [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 
 ## Try it out
 
@@ -141,6 +141,12 @@ Some tests require Windows, local models, or external fixtures. Check which test
 The repository also includes a legacy [standalone host](live_pilot/run_host.py) and [MCP server](live_pilot/mcp_server.py). You can use the desktop app without starting either service separately.
 
 Before committing, run `git status --short` and `git diff --cached`. Stage only files you intend to publish. When reporting a problem, include your Windows version, model type, steps to reproduce, and redacted error messages.
+
+## Acknowledgments
+
+We thank the authors and contributors of [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive). Live Pilot draws on MiniSkydive’s design and implementation of the transparent Windows overlay, floating controls, and captions. Voice activity detection and the legacy speech recognition path also use its `skydive_agent` package.
+
+MiniSkydive is licensed under Apache License 2.0. See [Third-party notices](THIRD_PARTY_NOTICES.md) for the source files, adaptations, and runtime dependencies.
 
 ## License
 

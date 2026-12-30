@@ -1,3 +1,5 @@
+# MicVad and Speech use MiniSkydive's external skydive_agent package.
+# See THIRD_PARTY_NOTICES.md for the upstream modules and license.
 """Local voice and planning. No desktop, remote API, microphone or downloads on import."""
 from __future__ import annotations
 
