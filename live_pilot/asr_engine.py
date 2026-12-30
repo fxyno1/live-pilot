@@ -29,14 +29,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .paths import LOCAL, configured_path
+from .voice_models import DEFAULT_MODELS_DIR, DEFAULT_SENSEVOICE_DIR, ensure_sensevoice, ready
 from .assistant_local import MicVad
 
-DEFAULT_MODELS_DIR = configured_path("LIVE_PILOT_ASR_DIR", LOCAL / "LivePilot/models")
 DEFAULT_FASTER_WHISPER_CACHE = DEFAULT_MODELS_DIR / "faster-whisper-cache"
-DEFAULT_SENSEVOICE_DIR = configured_path(
-    "LIVE_PILOT_SENSEVOICE_DIR", LOCAL / "MiniSkydive/models/sensevoice"
-)
 
 _CUDA_DLLS_REGISTERED = False
 _CUDA_DLL_LOCK = threading.Lock()
@@ -74,10 +70,6 @@ def _faster_whisper_available(models_root: Path = DEFAULT_MODELS_DIR) -> bool:
     try:
         ensure_cuda_dlls_registered()
         import faster_whisper  # noqa: F401
-        cache_dir = Path(models_root) / "faster-whisper-cache"
-        # Available if local cache already holds model files OR CUDA/CPU runtime is importable
-        if cache_dir.is_dir() and any(cache_dir.rglob("model.bin")):
-            return True
         return True
     except Exception:
         return False
@@ -152,7 +144,7 @@ def sanitize_dynamic_hotwords(raw_words: Sequence[str], *, limit: int = 36) -> L
 
 def available_asr_backends(models_root: Path = DEFAULT_MODELS_DIR) -> List[str]:
     out: List[str] = []
-    if (DEFAULT_SENSEVOICE_DIR / "model.int8.onnx").is_file():
+    if ready(DEFAULT_SENSEVOICE_DIR):
         out.append("sensevoice")
     if _faster_whisper_available(models_root):
         out.append("faster-whisper")
@@ -209,8 +201,15 @@ class LocalASREngine:
         avail = available_asr_backends(self.models_root)
         self.requested_backend = str(requested or "auto")
         req = (requested or "auto").strip().lower()
+        cached_whisper = any((self.models_root / "faster-whisper-cache").rglob("model.bin"))
+        needs_baseline = (req == "sensevoice" or
+                          (req in {"hybrid", "auto"} and not cached_whisper
+                           and not {"whisper-turbo", "qwen3-asr"}.intersection(avail)))
+        if needs_baseline and "sensevoice" not in avail:
+            ensure_sensevoice(DEFAULT_SENSEVOICE_DIR)
+            avail.append("sensevoice")
         if req == "hybrid":
-            if "faster-whisper" in avail and _cuda_ready_for_ct2():
+            if "faster-whisper" in avail and cached_whisper and _cuda_ready_for_ct2():
                 return "hybrid"
             if "qwen3-asr" in avail:
                 return "qwen3-asr"
@@ -245,7 +244,7 @@ class LocalASREngine:
         from faster_whisper import WhisperModel
         cache_dir = self.models_root / "faster-whisper-cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        local_only = any(cache_dir.rglob("model.bin"))
+        local_only = os.getenv("LIVE_PILOT_OFFLINE") == "1" or any(cache_dir.rglob("model.bin"))
         if _cuda_ready_for_ct2():
             try:
                 m = WhisperModel(
@@ -271,7 +270,7 @@ class LocalASREngine:
     def _ensure_partial_loaded_locked(self) -> None:
         if self._partial_recognizer is not None:
             return
-        if (DEFAULT_SENSEVOICE_DIR / "model.int8.onnx").is_file():
+        if ready(DEFAULT_SENSEVOICE_DIR):
             t0 = time.perf_counter()
             self._partial_recognizer = self._load_sensevoice()
             self.partial_load_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -299,7 +298,7 @@ class LocalASREngine:
             except Exception:
                 self._fw_failed = True
                 # Graceful zero-crash fallback to SenseVoice CPU!
-                if (DEFAULT_SENSEVOICE_DIR / "model.int8.onnx").is_file():
+                if ready(DEFAULT_SENSEVOICE_DIR):
                     self._recognizer = self._load_sensevoice()
                     self.load_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                     return
@@ -430,7 +429,7 @@ class LocalASREngine:
                     )
                 except Exception:
                     # Runtime fallback (e.g. sudden CUDA OOM) -> decode on CPU SenseVoice without losing the utterance!
-                    if self._recognizer is None and (DEFAULT_SENSEVOICE_DIR / "model.int8.onnx").is_file():
+                    if self._recognizer is None and ready(DEFAULT_SENSEVOICE_DIR):
                         self._recognizer = self._load_sensevoice()
                     if self._recognizer is None:
                         raise

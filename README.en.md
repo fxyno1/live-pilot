@@ -36,7 +36,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m live_pilot.skydive_overlay_app
 ```
 
-You can also double-click `LivePilot.pyw` in the repository root if Windows associates `.pyw` files with Python. Pass `--classic` to open the classic window. You can start with text input before installing the optional speech dependencies and model weights.
+You can also double-click `LivePilot.pyw` in the repository root if Windows associates `.pyw` files with Python. Pass `--classic` to open the classic window. Try text input first.
 
 ### 2. Choose a model
 
@@ -51,22 +51,24 @@ Try a read-only request first. If the model doesn’t respond, check the endpoin
 
 ## Voice input
 
-Voice input is optional. To use it, connect a microphone, grant microphone access in Windows, and set up the following components.
+Live Pilot runs independently of MiniSkydive. The overlay and classic window share Live Pilot’s speech pipeline. Text input works without a microphone or speech recognition weights.
 
-- **Voice activity detection** uses `skydive_agent` from the external MiniSkydive project. This repository does not include MiniSkydive. If you have a compatible source checkout, install it and its voice activity detection dependencies in the same virtual environment.
-- **SenseVoice** uses `sherpa-onnx` and reads `model.int8.onnx` and `tokens.txt` from `%LOCALAPPDATA%\MiniSkydive\models\sensevoice\`.
-- **faster-whisper** uses the `faster-whisper` package. It caches models in `faster-whisper-cache` under `LIVE_PILOT_ASR_DIR`, which defaults to `%LOCALAPPDATA%\LivePilot\models`. GPU inference also requires compatible CUDA runtime libraries.
-
-Enter the path to your local MiniSkydive checkout when prompted. Set the environment variable before starting Live Pilot from the same PowerShell session.
+The standard install includes CPU speech dependencies. Grant microphone access in Windows. On first microphone use, the default configuration downloads [SenseVoice INT8](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17) (about 240 MB) from Hugging Face if no suitable model is available. Live Pilot verifies the download before installing it locally. To prepare the model before launching the app, run the following command.
 
 ```powershell
-$env:LIVE_PILOT_ASR_DIR = Join-Path $env:LOCALAPPDATA 'LivePilot\models'
-$miniSkydive = Read-Host 'Path to the MiniSkydive source directory'
-.\.venv\Scripts\python.exe -m pip install -e "$miniSkydive"
-.\.venv\Scripts\python.exe -m pip install sherpa-onnx silero-vad faster-whisper
+.\.venv\Scripts\python.exe -m live_pilot.voice_models
 ```
 
-The default hybrid strategy selects a speech backend based on available models and hardware. You may need to obtain model weights separately. See [asr_engine.py](live_pilot/asr_engine.py) for the detection logic.
+**Optional NVIDIA acceleration**. On 64-bit Windows with a compatible driver, install the CUDA 12 runtime libraries and download Whisper large-v3-turbo. Restart the app to let hybrid mode use SenseVoice for partial transcripts and the GPU for final recognition.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-gpu.txt
+.\.venv\Scripts\python.exe -m live_pilot.voice_models --whisper
+```
+
+**Offline speech recognition**. Place matching `model.int8.onnx` and `tokens.txt` files in the SenseVoice directory listed below, or point `LIVE_PILOT_SENSEVOICE_DIR` to an existing model. Set `$env:LIVE_PILOT_OFFLINE = '1'` before launch to prevent automatic speech model downloads. This setting does not disable requests to a cloud decision model.
+
+[Voice activity detection](live_pilot/voice_activity.py) runs the Silero VAD model bundled with faster-whisper through ONNX Runtime. See [voice_models.py](live_pilot/voice_models.py) for model setup and [asr_engine.py](live_pilot/asr_engine.py) for recognition.
 
 ## Path configuration
 
@@ -84,7 +86,7 @@ For other paths, Live Pilot checks the corresponding environment variable first,
 | Key | Default location or purpose |
 | --- | --- |
 | `LIVE_PILOT_ASR_DIR` | `%LOCALAPPDATA%\LivePilot\models` |
-| `LIVE_PILOT_SENSEVOICE_DIR` | `%LOCALAPPDATA%\MiniSkydive\models\sensevoice` |
+| `LIVE_PILOT_SENSEVOICE_DIR` | `LIVE_PILOT_ASR_DIR\sensevoice` |
 | `OLLAMA_MODELS` | `%USERPROFILE%\.ollama\models`. Configure a separately running Ollama service independently. |
 | `LIVE_PILOT_WORK_DIR` | `%USERPROFILE%\.live_pilot` for legacy host data, external test fixtures, and demo results |
 | `LIVE_PILOT_IPC_DESCRIPTOR` | `runtime\host_ipc.json` under the working directory, shared by the host and MCP server |
@@ -133,7 +135,7 @@ flowchart LR
 Run the following command from the repository root to check conversation handling, browser input, instance isolation, completion checks, and safeguards against repeated actions.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input
+.\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input tests.test_standalone_voice
 ```
 
 Some tests require Windows, local models, or external fixtures. Check which tests were skipped when prerequisites are missing. The path safety tests for the external `benchmark_0a1.py` script require `os.path.isreserved` from Python 3.13 or later. Read older scripts before running them because they may open real applications. Avoid running desktop demos while you’re using the same desktop.
@@ -144,7 +146,7 @@ Before committing, run `git status --short` and `git diff --cached`. Stage only 
 
 ## Acknowledgments
 
-We thank the authors and contributors of [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive). Live Pilot draws on MiniSkydive’s design and implementation of the transparent Windows overlay, floating controls, and captions. Voice activity detection and the legacy speech recognition path also use its `skydive_agent` package.
+We thank the authors and contributors of [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive). Live Pilot draws on MiniSkydive’s design and implementation of the transparent Windows overlay, floating controls, and captions. Earlier versions used its speech interfaces. Live Pilot now maintains its own speech pipeline.
 
 MiniSkydive is licensed under Apache License 2.0. See [Third-party notices](THIRD_PARTY_NOTICES.md) for the source files, adaptations, and runtime dependencies.
 

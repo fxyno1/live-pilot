@@ -1,0 +1,5 @@
+# Optional NVIDIA CUDA 12 libraries for faster-whisper on 64-bit Windows.
+-r requirements.txt
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cuda-nvrtc-cu12==12.9.86
+nvidia-cudnn-cu12==9.29.0.40

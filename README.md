@@ -36,7 +36,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m live_pilot.skydive_overlay_app
 ```
 
-也可以双击项目根目录的 `LivePilot.pyw`（需要 Windows 将 .pyw 文件关联到 Python）。传入 `--classic` 可使用经典窗口。基础依赖不包含模型权重和完整语音环境，可以先使用文字输入。
+也可以双击项目根目录的 `LivePilot.pyw`（需要 Windows 将 .pyw 文件关联到 Python）。传入 `--classic` 可使用经典窗口。首次使用可以先试文字输入。
 
 ### 2. 选择决策模型
 
@@ -51,22 +51,24 @@ py -3.12 -m venv .venv
 
 ## 语音输入
 
-语音为可选功能。开麦前需要可用的录音设备、Windows 麦克风权限和以下额外依赖。
+Live Pilot 可独立安装和运行。全屏浮层和经典窗口共用一套语音处理代码，无需下载 MiniSkydive。文字输入无需麦克风或语音模型。
 
-- **语音活动检测**使用外部 MiniSkydive 工程的 `skydive_agent`。仓库未包含该工程。已有兼容源码时，在同一虚拟环境安装它及所需的 VAD 依赖。
-- **SenseVoice** 使用 `sherpa-onnx`，读取 `%LOCALAPPDATA%\MiniSkydive\models\sensevoice\` 中的 `model.int8.onnx` 和 `tokens.txt`。
-- **faster-whisper** 使用 `faster-whisper` 包。模型缓存位于 `LIVE_PILOT_ASR_DIR` 指定目录下的 `faster-whisper-cache`，默认根目录为 `%LOCALAPPDATA%\LivePilot\models`。GPU 推理还需匹配的 CUDA 运行库。
-
-运行下例时，输入本机 MiniSkydive 源码目录。环境变量需在启动应用前设置。
+标准安装包含 CPU 语音依赖。允许 Windows 麦克风访问后即可开麦。首次开麦时，如果没有可用的识别模型，默认配置会从 Hugging Face 下载 [SenseVoice INT8](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17)（约 240 MB），校验后存入本机。也可以在启动前预下载。
 
 ```powershell
-$env:LIVE_PILOT_ASR_DIR = Join-Path $env:LOCALAPPDATA 'LivePilot\models'
-$miniSkydive = Read-Host 'MiniSkydive 源码目录'
-.\.venv\Scripts\python.exe -m pip install -e "$miniSkydive"
-.\.venv\Scripts\python.exe -m pip install sherpa-onnx silero-vad faster-whisper
+.\.venv\Scripts\python.exe -m live_pilot.voice_models
 ```
 
-默认混合策略会根据本地模型和硬件选择后端。安装 Python 包不等于已经备好模型。具体检测条件见 [asr_engine.py](live_pilot/asr_engine.py)。
+**可选 NVIDIA 加速**。在配有兼容驱动的 64 位 Windows 上，运行以下命令安装 CUDA 12 运行库并额外下载 Whisper large-v3-turbo。重启应用后，默认混合模式可用 SenseVoice 提供中间转写，用 GPU 完成最终识别。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-gpu.txt
+.\.venv\Scripts\python.exe -m live_pilot.voice_models --whisper
+```
+
+**离线使用**。将配套的 `model.int8.onnx` 和 `tokens.txt` 放在下表指定的 SenseVoice 目录，或用 `LIVE_PILOT_SENSEVOICE_DIR` 指向已有模型。启动前设置 `$env:LIVE_PILOT_OFFLINE = '1'` 可禁止语音模型自动下载。此设置不影响云端决策请求。
+
+[语音活动检测](live_pilot/voice_activity.py) 通过 ONNX Runtime 运行 faster-whisper 随包提供的 Silero VAD。模型准备与识别分别见 [voice_models.py](live_pilot/voice_models.py) 和 [asr_engine.py](live_pilot/asr_engine.py)。
 
 ## 路径配置
 
@@ -84,7 +86,7 @@ $miniSkydive = Read-Host 'MiniSkydive 源码目录'
 | 键名 | 默认位置或用途 |
 | --- | --- |
 | `LIVE_PILOT_ASR_DIR` | `%LOCALAPPDATA%\LivePilot\models` |
-| `LIVE_PILOT_SENSEVOICE_DIR` | `%LOCALAPPDATA%\MiniSkydive\models\sensevoice` |
+| `LIVE_PILOT_SENSEVOICE_DIR` | `LIVE_PILOT_ASR_DIR\sensevoice` |
 | `OLLAMA_MODELS` | `%USERPROFILE%\.ollama\models`，已独立运行的 Ollama 服务需另行配置 |
 | `LIVE_PILOT_WORK_DIR` | `%USERPROFILE%\.live_pilot` 下的早期宿主数据、外部测试样本及演示结果 |
 | `LIVE_PILOT_IPC_DESCRIPTOR` | 工作目录下的 `runtime\host_ipc.json`，宿主与 MCP 共用 |
@@ -133,7 +135,7 @@ flowchart LR
 在仓库根目录运行以下命令，检查对话、浏览器输入、实例隔离、完成核验与重复操作保护。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input
+.\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input tests.test_standalone_voice
 ```
 
 部分测试依赖 Windows、本机模型或外部历史样本。缺少条件时请区分跳过与通过。外部基准脚本 `benchmark_0a1.py` 的路径安全测试依赖 Python 3.13+ 的 `os.path.isreserved`。早期脚本可能启动真实应用，执行前先阅读代码。不要在使用个人桌面时并行运行实机演示。
@@ -144,7 +146,7 @@ flowchart LR
 
 ## 致谢
 
-感谢 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 的作者和贡献者。Live Pilot 的 Windows 透明浮层、悬浮操作栏和字幕显示参考了 MiniSkydive 的设计与部分实现。语音活动检测和经典语音识别路径还会调用其 `skydive_agent` 包。
+感谢 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 的作者和贡献者。Live Pilot 的 Windows 透明浮层、悬浮操作栏和字幕显示参考了 MiniSkydive 的设计与部分实现。早期版本使用过其语音接口，当前版本已独立实现语音处理流程。
 
 MiniSkydive 采用 Apache License 2.0。具体参考文件、改动和依赖关系见[第三方声明](THIRD_PARTY_NOTICES.md)。
 

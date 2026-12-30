@@ -12,18 +12,16 @@
 
 [Live Pilot’s overlay](live_pilot/skydive_overlay_app.py) adapts parts of MiniSkydive’s Windows overlay and follows its design for click-through window styles, transparent window initialization, floating controls, and caption management. Live Pilot contributors modified the overlay to integrate animated pointer rendering, task feedback, and input handling.
 
-### 语音运行时依赖 · Speech dependencies
+### 历史语音依赖 · Historical speech dependency
 
-[assistant_local.py](live_pilot/assistant_local.py) 在运行时从外部安装的 `skydive_agent` 包导入以下接口。该包的源码未随本仓库分发。
+早期版本的 MicVad 和 Speech 使用过 MiniSkydive 的 skydive_agent 接口。当前版本保留浮层来源声明，语音功能无需安装或导入该包。
 
-[assistant_local.py](live_pilot/assistant_local.py) imports the following interfaces at runtime from a separately installed copy of `skydive_agent`. This repository does not bundle the package source.
+Earlier versions of MicVad and Speech used MiniSkydive’s skydive_agent interfaces. The overlay attribution still applies. The current speech pipeline does not import or require that package.
 
-| Live Pilot | MiniSkydive | 用途 / Purpose |
-| --- | --- | --- |
-| `MicVad` | [make_vad](https://github.com/MiG-NJU/MiniSkydive/blob/19013b5915ab38c379f2b08d48a160fa17e654bd/src/skydive_agent/audio/vad.py) | 语音活动检测 / Voice activity detection |
-| `Speech` | [LocalSenseVoiceASR](https://github.com/MiG-NJU/MiniSkydive/blob/19013b5915ab38c379f2b08d48a160fa17e654bd/src/skydive_agent/audio/asr.py) | 经典语音识别 / Legacy speech recognition |
-| `MicVad`, `Speech` | [VADConfig, ASRConfig](https://github.com/MiG-NJU/MiniSkydive/blob/19013b5915ab38c379f2b08d48a160fa17e654bd/src/skydive_agent/config.py) | 语音配置 / Speech configuration |
+## 语音组件 · Speech components
 
-上述提交用于定位核对过的源码。实际运行版本由本机安装的包决定。
+- [Silero VAD](https://github.com/snakers4/silero-vad) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper) · [ONNX Runtime](https://github.com/microsoft/onnxruntime) — 语音活动检测使用 faster-whisper 随包提供的 ONNX 文件。Live Pilot runs the ONNX model distributed with faster-whisper.
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) · [SenseVoice INT8](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17) — 本地 CPU 转写。Local CPU transcription.
+- [CTranslate2](https://github.com/OpenNMT/CTranslate2) · [Whisper large-v3-turbo](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo) — 可选语音识别后端。Optional speech recognition backend.
 
-The revision above identifies the source reviewed for this notice. The installed package determines the version used at runtime.
+以上第三方软件和模型适用各自的许可条款。Third-party software and models remain subject to their respective licenses.

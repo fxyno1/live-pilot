@@ -1,5 +1,3 @@
-# MicVad and Speech use MiniSkydive's external skydive_agent package.
-# See THIRD_PARTY_NOTICES.md for the upstream modules and license.
 """Local voice and planning. No desktop, remote API, microphone or downloads on import."""
 from __future__ import annotations
 
@@ -976,8 +974,7 @@ class MicVad:
     ):
         import numpy as np
         import math
-        from skydive_agent.audio.vad import make_vad
-        from skydive_agent.config import VADConfig
+        from .voice_activity import VoiceActivity
         self.np = np
         self._math = math
         self.mode = "轻声"
@@ -986,16 +983,9 @@ class MicVad:
         self.enable_partial = bool(enable_partial)
         self.onset_threshold = float(onset_threshold)
         self.sustain_threshold = float(sustain_threshold)
-        self.engine = make_vad(VADConfig(
-            backend="silero",
-            hangover_ms=self.hangover_ms,
-            speech_dbfs=-46,
-            silero_threshold=self.onset_threshold,
-            start_ms=self.start_ms,
-            streaming_partial=self.enable_partial,
-            partial_min_ms=420,
-            partial_interval_ms=360,
-        ))
+        self.engine = VoiceActivity(
+            hangover_ms=self.hangover_ms, start_ms=self.start_ms, partial=self.enable_partial,
+        )
         self.noise_floor_dbfs = -56.0
         self.last_peak_dbfs = -90.0
         self.effective_speech_dbfs = -46.0
@@ -1012,11 +1002,8 @@ class MicVad:
         self.effective_speech_dbfs = self._MODE_FLOOR_DBFS.get(self.mode, -46.0)
         self._hp_prev_x = 0.0
         self._hp_prev_y = 0.0
-        if hasattr(self.engine, "cfg"):
-            if hasattr(self.engine.cfg, "speech_dbfs"):
-                self.engine.cfg.speech_dbfs = self.effective_speech_dbfs
-            if hasattr(self.engine.cfg, "silero_threshold"):
-                self.engine.cfg.silero_threshold = self.onset_threshold
+        self.engine.cfg.speech_dbfs = self.effective_speech_dbfs
+        self.engine.cfg.silero_threshold = self.onset_threshold
         self.recent = deque(maxlen=16)  # ~512ms continuous pre-roll
         self.prefix = b""
         self.pending = bytearray()
@@ -1096,14 +1083,10 @@ class MicVad:
 
             adaptive_dbfs = max(mode_floor, min(-18.0, self.noise_floor_dbfs + 9.5))
             self.effective_speech_dbfs = adaptive_dbfs
-            if hasattr(self.engine, "cfg"):
-                if hasattr(self.engine.cfg, "speech_dbfs"):
-                    self.engine.cfg.speech_dbfs = adaptive_dbfs
-                # Dual-threshold hysteresis: stricter onset, softer sustain so quiet tails & fillers stay intact!
-                if hasattr(self.engine.cfg, "silero_threshold"):
-                    self.engine.cfg.silero_threshold = (
-                        self.sustain_threshold if self.engine.in_speech else self.onset_threshold
-                    )
+            self.engine.cfg.speech_dbfs = adaptive_dbfs
+            self.engine.cfg.silero_threshold = (
+                self.sustain_threshold if self.engine.in_speech else self.onset_threshold
+            )
 
             boosted = scaled.astype("<i2").tobytes()
             self.level = min(100, max(self.level * 0.84, post_peak / 160.0))
@@ -1124,37 +1107,16 @@ class MicVad:
 
 
 class Speech:
+    """Classic interface backed by the same local recognizer as the overlay."""
+
     def __init__(self):
-        from skydive_agent.audio.asr import LocalSenseVoiceASR
-        from skydive_agent.config import ASRConfig
-        self.vad = MicVad()
-        self.asr = LocalSenseVoiceASR(ASRConfig(), auto_download=False)
-        self.asr._ensure_loaded_sync()
-        self.lock = threading.Lock()
+        from .asr_engine import LocalASREngine
+        self.engine = LocalASREngine(backend="sensevoice", hangover_ms=HANGOVER, enable_partial=False)
+        self.engine.warmup()
+        self.vad = self.engine.vad
 
     def decode(self, pcm):
-        with self.lock:
-            return self.asr._transcribe_sync(pcm, 16000).strip()
+        return self.engine.decode(pcm).strip()
 
     def listen(self, done, start, finish, ready, sensitivity=lambda: "轻声"):
-        import sounddevice as sd
-        self.vad.mode = sensitivity()
-        self.vad.reset()
-        with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=512, latency="low") as mic:
-            ready()
-            token = None
-            while not done.is_set():
-                raw, overflow = mic.read(512)
-                if done.is_set():
-                    break
-                if overflow:
-                    raise RuntimeError("麦克风数据中断，请重新开启")
-                self.vad.mode = sensitivity()
-                for e in self.vad.feed(bytes(raw)):
-                    if e.kind == "speech_start":
-                        token = start()
-                    if e.duration_ms > 30000:
-                        raise RuntimeError("单句超过 30 秒，请分开说")
-                    if e.kind == "speech_end" and token is not None:
-                        finish(e.pcm, token)
-                        token = None
+        self.engine.listen(done, start, finish, ready, sensitivity)

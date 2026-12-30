@@ -40,7 +40,7 @@ from .agent_brain import AgentBrain, AgentTurnTrace, DEFAULT_BRAIN_MODEL, Ollama
 from .app_handoff import WindowInfo
 from .app_index import AppIndex
 from .asr_engine import LocalASREngine
-from .assistant_local import Cancelled, Gate, LocalModel, Speech, check, instruction
+from .assistant_local import Cancelled, Gate, LocalModel, check, instruction
 from .cloud_brain import BrainSettings, create_brain_client, load_settings
 from .desktop_state import DesktopStateTracker
 from .explorer_uia import ExplorerUiaWorker
@@ -1568,14 +1568,12 @@ class SkydiveOverlayApp:
     def _speech(self):
         with self.voice_lock:
             if self.voice is None:
-                try:
-                    self.voice = LocalASREngine(
-                        backend=self.asr_backend,
-                        hotwords_provider=self._collect_dynamic_hotwords,
-                    )
-                    self.voice.warmup()
-                except Exception:
-                    self.voice = Speech()
+                engine = LocalASREngine(
+                    backend=self.asr_backend,
+                    hotwords_provider=self._collect_dynamic_hotwords,
+                )
+                engine.warmup()
+                self.voice = engine
             return self.voice
 
     def _listen_loop(self, stop: threading.Event) -> None:
@@ -1692,19 +1690,12 @@ class SkydiveOverlayApp:
 
         try:
             sp_eng = self._speech()
-            try:
-                sp_eng.listen(
-                    stop, on_start, on_finish,
-                    lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
-                    lambda: "轻声",
-                    on_partial=on_partial,
-                )
-            except TypeError:
-                sp_eng.listen(
-                    stop, on_start, on_finish,
-                    lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
-                    lambda: "轻声",
-                )
+            sp_eng.listen(
+                stop, on_start, on_finish,
+                lambda: self.ui_q.put(("caption", None, ("正在听… 请直接说出你的指令", "idle"))),
+                lambda: "轻声",
+                on_partial=on_partial,
+            )
         except Exception as err:
             if not stop.is_set():
                 self.ui_q.put(("caption", None, (f"麦克风已停：{err}", "failed")))
