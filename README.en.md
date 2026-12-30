@@ -1,0 +1,149 @@
+# Live Pilot
+
+[简体中文](README.md) | **English**
+
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
+Control your Windows desktop by voice or text. Live Pilot inspects open windows and the screen, calls tools to carry out your instructions, and checks the result. A separate pointer on a transparent overlay shows you where Pilot is about to click.
+
+**v0.6.8 · Windows · Python 3.12 · Experimental**
+
+[Quick start](#quick-start) · [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [License](#license)
+
+## Try it out
+
+| Ask Pilot | What to expect |
+| --- | --- |
+| “Tell me what options are on this page without clicking anything.” | Pilot answers from the screen. This is a good first test. |
+| “Find the browser I already have open and bring it to the front.” | Pilot looks through existing windows and tries to activate the matching one. |
+| “Switch this map to satellite view and check that it worked.” | Pilot locates the layer control, clicks it, checks the map again, and reports the result. |
+
+You can add details as you speak or interrupt Pilot during a task. Speech recognition, overlapping windows, and how each app handles background input can affect the result. Start with a blank document or a temporary browser window.
+
+## Quick start
+
+You need Windows, Python 3.12 with **Tk**, Git, and PowerShell. Live Pilot uses Windows WinRT OCR to read text on the screen. Install the Windows OCR components for the languages used in your apps.
+
+### 1. Install the base dependencies
+
+Run these commands in PowerShell. They call the virtual environment’s Python interpreter directly, so you can leave your execution policy unchanged.
+
+```powershell
+git clone https://github.com/fxyno1/live-pilot.git
+Set-Location live-pilot
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m live_pilot.skydive_overlay_app
+```
+
+You can also double-click `LivePilot.pyw` in the repository root if Windows associates `.pyw` files with Python. Pass `--classic` to open the classic window. You can start with text input before installing the optional speech dependencies and model weights.
+
+### 2. Choose a model
+
+Open Settings in the overlay, choose a provider, and save your configuration.
+
+| Provider | What to configure |
+| --- | --- |
+| Local Ollama | Start Ollama, install a model that supports tool calling, and select its name in Settings. The default model name is `gemma4:e2b`. |
+| Cloud API | Enter an OpenAI-compatible endpoint, a model name, and your own API key. To share screenshots with the model, choose one that accepts images and enable vision. |
+
+Try a read-only request first. If the model doesn’t respond, check the endpoint, model name, tool-calling support, and credentials. If OCR misses Chinese characters, check that the matching Windows language components are installed.
+
+## Voice input
+
+Voice input is optional. To use it, connect a microphone, grant microphone access in Windows, and set up the following components.
+
+- **Voice activity detection** uses `skydive_agent` from the external MiniSkydive project. This repository does not include MiniSkydive. If you have a compatible source checkout, install it and its voice activity detection dependencies in the same virtual environment.
+- **SenseVoice** uses `sherpa-onnx` and reads `model.int8.onnx` and `tokens.txt` from `%LOCALAPPDATA%\MiniSkydive\models\sensevoice\`.
+- **faster-whisper** uses the `faster-whisper` package. It caches models in `faster-whisper-cache` under `LIVE_PILOT_ASR_DIR`, which defaults to `%LOCALAPPDATA%\LivePilot\models`. GPU inference also requires compatible CUDA runtime libraries.
+
+Enter the path to your local MiniSkydive checkout when prompted. Set the environment variable before starting Live Pilot from the same PowerShell session.
+
+```powershell
+$env:LIVE_PILOT_ASR_DIR = Join-Path $env:LOCALAPPDATA 'LivePilot\models'
+$miniSkydive = Read-Host 'Path to the MiniSkydive source directory'
+.\.venv\Scripts\python.exe -m pip install -e "$miniSkydive"
+.\.venv\Scripts\python.exe -m pip install sherpa-onnx silero-vad faster-whisper
+```
+
+The default hybrid strategy selects a speech backend based on available models and hardware. You may need to obtain model weights separately. See [asr_engine.py](live_pilot/asr_engine.py) for the detection logic.
+
+## Path configuration
+
+After moving or cloning the project, open a fresh terminal and use the base Python installation to recreate the virtual environment as shown above. Avoid copying an old environment or creating one inside another. Live Pilot resolves source files, tools, and bundled samples relative to the repository root. Update any Windows shortcuts that still point to the old location.
+
+`LivePilot.pyw` looks for a Python interpreter in the following order. Running `python -m live_pilot.skydive_overlay_app` directly uses the current interpreter.
+
+1. The `LIVE_PILOT_PYTHON` environment variable.
+2. `.venv\Scripts\pythonw.exe` or `.venv\Scripts\python.exe` in the repository.
+3. `LIVE_PILOT_PYTHON` in your personal path configuration.
+4. The interpreter that opened the launcher.
+
+For other paths, Live Pilot checks the corresponding environment variable first, then the optional `%USERPROFILE%\.live_pilot\paths.json` file, and finally the defaults below. Set only the entries you want to override. Use absolute paths. You can include `~` and Windows environment variables. Only point Live Pilot to executables you trust.
+
+| Key | Default location or purpose |
+| --- | --- |
+| `LIVE_PILOT_ASR_DIR` | `%LOCALAPPDATA%\LivePilot\models` |
+| `LIVE_PILOT_SENSEVOICE_DIR` | `%LOCALAPPDATA%\MiniSkydive\models\sensevoice` |
+| `OLLAMA_MODELS` | `%USERPROFILE%\.ollama\models`. Configure a separately running Ollama service independently. |
+| `LIVE_PILOT_WORK_DIR` | `%USERPROFILE%\.live_pilot` for legacy host data, external test fixtures, and demo results |
+| `LIVE_PILOT_IPC_DESCRIPTOR` | `runtime\host_ipc.json` under the working directory, shared by the host and MCP server |
+| `LIVE_PILOT_SIDECAR` | Optional iCode Dive backend. Live Pilot searches Windows installation directories by default. |
+
+For example, save the following in `paths.json` and restart Live Pilot. Changing a path does not move existing files.
+
+```json
+{
+  "LIVE_PILOT_ASR_DIR": "%LOCALAPPDATA%/LivePilot/models",
+  "LIVE_PILOT_WORK_DIR": "~/LivePilotWorkspace"
+}
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Text or local speech transcript] --> B[Conversation and task state]
+    B --> C[AgentBrain]
+    C <--> D[Local or cloud model]
+    C --> E[Tool registry and execution checks]
+    E --> F[Windows apps and controls]
+    F --> G[Screenshots / OCR / Control state]
+    G --> C
+    C --> H[Reply or ask for clarification]
+```
+
+| Source | Responsibility |
+| --- | --- |
+| [Overlay](live_pilot/skydive_overlay_app.py) · [Conversation](live_pilot/conversation_state.py) | Accept instructions and handle follow-ups, corrections, and interruptions. |
+| [Agent](live_pilot/agent_brain.py) · [Tools](live_pilot/tool_registry.py) | Build context, call tools, and check the results before reporting completion. |
+| [Desktop state](live_pilot/desktop_state.py) · [Visual targets](live_pilot/visual_targets.py) | Track screen observations, windows, and target coordinates. |
+| [Pointer](live_pilot/visual_mouse.py) · [Input](live_pilot/independent_input.py) | Send messages to the target window and interact with controls through available interfaces. |
+| [Loop guard](live_pilot/loop_guard.py) · [Instance guard](live_pilot/instance_guard.py) | Limit repeated actions and detect conflicts between running instances. |
+
+## Privacy and controls
+
+- **To stop Pilot**, press Esc twice or use the Stop button. Actions already sent to an app may have taken effect. If the outcome is uncertain, check the target app before retrying.
+- **The overlay draws Pilot’s pointer.** Some apps ignore background messages, and some text fields require foreground focus. Activating a window can change which app receives input. Move focus away from sensitive fields before starting a task.
+- **Cloud requests** may include instructions, transcripts, window titles, tool results, and screen content. With cloud vision enabled, Live Pilot may send screenshots to your provider. Close anything you don’t want to share.
+- **Local files** include `%USERPROFILE%\.live_pilot\settings.json`, which may contain credentials, and the `logs\` and `runtime\` folders next to it. Keep these files, browser profiles, personal recordings, and unredacted screenshots private.
+
+## Development and testing
+
+Run the following command from the repository root to check conversation handling, browser input, instance isolation, completion checks, and safeguards against repeated actions.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input
+```
+
+Some tests require Windows, local models, or external fixtures. Check which tests were skipped when prerequisites are missing. The path safety tests for the external `benchmark_0a1.py` script require `os.path.isreserved` from Python 3.13 or later. Read older scripts before running them because they may open real applications. Avoid running desktop demos while you’re using the same desktop.
+
+The repository also includes a legacy [standalone host](live_pilot/run_host.py) and [MCP server](live_pilot/mcp_server.py). You can use the desktop app without starting either service separately.
+
+Before committing, run `git status --short` and `git diff --cached`. Stage only files you intend to publish. When reporting a problem, include your Windows version, model type, steps to reproduce, and redacted error messages.
+
+## License
+
+Live Pilot is licensed under the [Apache License 2.0](LICENSE). You may use, modify, and distribute the project, including for commercial purposes, subject to the license terms.
+
+Third-party dependencies, external models, and model weights are subject to their own licenses.
