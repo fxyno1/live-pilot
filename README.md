@@ -1,5 +1,7 @@
 # Live Pilot
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
 用语音或文字指挥 Windows 桌面。Live Pilot 会观察窗口和屏幕，调用工具执行操作，再检查画面或控件是否发生了预期变化。透明浮层上的独立指针会显示它准备点哪里。
 
 **v0.6.8 · Windows · Python 3.12 · 实验性项目**
@@ -137,3 +139,9 @@ flowchart LR
 仓库还保留了早期 [独立宿主](live_pilot/run_host.py) 和 [MCP 服务](live_pilot/mcp_server.py)。普通桌面使用无需单独启动这些组件。
 
 提交前运行 `git status --short` 和 `git diff --cached`，只暂存需要公开的文件。报告问题时请附系统版本、模型类型、复现步骤和脱敏后的错误提示。
+
+## 许可证
+
+Live Pilot 采用 [Apache License 2.0](LICENSE)。你可以在遵守许可条款的前提下使用、修改和分发本项目，包括用于商业用途。
+
+第三方依赖、外部模型及其权重适用各自的许可条款。
