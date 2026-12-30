@@ -1,99 +1,107 @@
-# Live Pilot (v0.5)
+# Live Pilot
 
-Windows 桌面协作智能体。双击 [LivePilot.pyw](LivePilot.pyw) 或桌面快捷方式 `C:\Users\Dell\Desktop\Live-Pilot\启动 Live Pilot.lnk` 打开[全屏透明浮层和底部操作条](live_pilot/skydive_overlay_app.py)。用语音或文字直接表达目标，Pilot 会由本地大模型通过 Tool Calling 自主观察屏幕、动态检索本机应用、独立操控目标窗口，同时不抢占用户真实鼠标。启动参数 `--classic` 可打开原有[窗口界面](live_pilot/assistant_app.py)。
+用语音或文字指挥 Windows 桌面。Live Pilot 会观察窗口和屏幕，调用工具执行操作，再检查画面或控件是否发生了预期变化。透明浮层上的独立指针会显示它准备点哪里。
 
-## v0.5 智能体架构
+**v0.6.8 · Windows · Python 3.12 · 实验性项目**
 
-```text
-用户语音 / 文字
-  -> LocalASREngine (CPU ONNX: whisper-turbo-int8 默认 / sensevoice 回退)
-  -> AppIndex 动态应用索引 + 通用音近/拼音候选 (无固定应用映射表)
-  -> AgentBrain + OllamaBrainClient (默认 gemma4:e2b 原生 Tool Calling, 回滚 qwen3-vl:4b)
-  -> ToolRegistry (45 个标准化工具，5 大能力域 + reply_user)
-  -> 独立执行后端 (UIA / Win32 PostMessageW / Explorer COM / 隔离浏览器 CDP / 按需 qwen3-vl:4b 视觉定位)
-  -> 真实 ToolResult 回执 + 循环/重复/未知副作用/取消保护 -> 简洁中文回复
-```
+[快速开始](#快速开始) · [语音输入](#语音输入) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试)
 
-- **[live_pilot/app_index.py](live_pilot/app_index.py)**：动态读取 Windows 开始菜单 AppsFolder（`Get-StartApps`）、桌面/开始菜单 `.lnk`、注册表（`App Paths` / `Uninstall`）和当前运行窗口（含最小化），支持 TTL 与 `%LOCALAPPDATA%\LivePilot\app_index_cache.json` 磁盘缓存，以及基于 `jellyfish` / `pypinyin` 的通用音近候选召回与动态热词。
-- **[live_pilot/tool_registry.py](live_pilot/tool_registry.py)**：注册 45 个带 JSON Schema 的工具（环境观察 11、应用搜索与管理 10、独立鼠标与界面操作 10、文本与键盘 6、文件与文档 7、`reply_user` 1）。
-- **[live_pilot/agent_brain.py](live_pilot/agent_brain.py)**：原生 Ollama `tools` 多步循环（失败时单次严格 JSON Schema 兜底）、滚动记忆摘要压缩、`num_ctx=8192`、耗时/步数/重复动作/`A→B→A→B` 循环/连续无变化/`outcome_unknown` 不盲目重试、`Gate` 取消令牌与脱敏调用轨迹。
-- **[live_pilot/asr_engine.py](live_pilot/asr_engine.py)**：基于 `sherpa-onnx` 的 CPU 推理可插拔语音引擎，显存 100% 留给决策与视觉模型。支持 `whisper-turbo`（默认）、`sensevoice`（低延迟基线）以及预留的 `qwen3-asr` 适配口。
-- **[live_pilot/app_activation.py](live_pilot/app_activation.py)**：将「窗口激活/恢复前置」与「移动系统鼠标」彻底分离，绝不注入系统鼠标移动。
-- **[live_pilot/skydive_overlay_app.py](live_pilot/skydive_overlay_app.py)**：保留全屏点击穿透透明浮层、`WDA_EXCLUDEFROMCAPTURE`、独立 `Pilot` 动画指针、底部悬浮栏、开口打断（提前快照窗口环境）、停止按钮与双击 Esc 急停。
+## 可以试试
 
-## 启动与依赖配置
+| 对 Pilot 说 | 可以观察到什么 |
+| --- | --- |
+| “只看当前页面，告诉我有哪些选项，不要点击。” | 根据屏幕内容回答，适合第一次试用。 |
+| “找到已经打开的浏览器，把它调到前面。” | 检索现有窗口，尝试激活目标。 |
+| “把当前地图切换到卫星图，确认一下有没有切成功。” | 定位图层控件、点击、重新观察并报告结果。 |
 
-本机已配置环境可直接双击 `LivePilot.pyw`（使用 `E:\程序\MiniSkydive\.venv\Scripts\pythonw.exe`）。在其他 Windows Python 3.12（含 Tk）环境中：
+也可以分段补充要求，或在执行中开口打断。语音识别、窗口遮挡和应用自身对后台输入的支持都会影响结果。建议先用空白文档或临时浏览器窗口试用。
 
-```powershell
-python -m pip install -r requirements.txt
-python -m live_pilot.skydive_overlay_app
-```
+## 快速开始
 
-运行前请检查以下本机模型与组件：
+准备带 **Tk** 的 Windows Python 3.12、Git 和 PowerShell。屏幕文字识别使用 Windows WinRT OCR，请安装对应界面语言的 OCR 组件。
 
-- **决策与视觉模型（Ollama，默认目录 `D:/Ollama/models`）**：
-  - 默认决策大脑：`gemma4:e2b`（原生 Tool Calling，RTX 4060 Laptop 8GB 下热推理约 207 ms）。
-  - 按需视觉定位（`locate_icon`）及回滚大脑：`qwen3-vl:4b`（图标定位 4/4，平均误差 2.9 px）。
-  - 回滚方式：实例化 `SkydiveOverlayApp(..., brain_model="qwen3-vl:4b")`。
-- **本地语音识别（CPU ONNX，默认目录 `D:\LivePilotModels`，可用环境变量 `LIVE_PILOT_ASR_DIR` 覆盖）**：
-  - 默认：`whisper-turbo-int8`（`D:\LivePilotModels\whisper-turbo-int8\`，含 `turbo-encoder.int8.onnx`、`turbo-decoder.int8.onnx`、`turbo-tokens.txt`），默认 `num_threads=8`。
-  - 回退/基线：`sensevoice`（`%LOCALAPPDATA%\MiniSkydive\models\sensevoice\`，含 `model.int8.onnx`、`tokens.txt`）。
-  - 语音 VAD 依赖外部 MiniSkydive 工程提供的 `skydive_agent` 0.2.0 与 `sherpa-onnx`、`silero-vad`（可在相同环境执行 `python -m pip install -e "E:\程序\MiniSkydive"`，按实际路径替换）。
-- **系统能力**：Windows UI Automation、PowerShell 与 WinRT OCR（中文画面需安装中文 OCR 语言包）。
+### 1. 安装基础依赖
 
-仓库仅包含应用源码、宿主、测试代码、泛化测试集和三段合成语音演示样本。模型权重、虚拟环境、外部依赖工程、IPC 凭据、日志和私人截图均留在本机。
-
-## 安全与独立鼠标约束
-
-- 正式路径禁止使用 `SendInput` 注入鼠标移动、`SetCursorPos`、`mouse_event`、`pyautogui.moveTo` 或隐藏系统鼠标。
-- 独立点击/双击/右击/滚动通过 UIA、`PostMessageW`、Explorer COM 或显式注册的隔离浏览器 CDP 会话执行；用户可同时自由移动真实鼠标。
-- `drag` 工具在无受控 CDP 会话时明确返回 `unsupported`，不会退回系统鼠标拖拽。
-- 对忽略后台消息的窗口（例如部分非 CDP Electron/自绘应用），返回 `unverified` 并停止重试，绝不抢占用户鼠标。
-- 前景键盘输入需要单独授权；敏感操作保留确认；连续按两次 Esc 或点击停止按钮可立即急停。
-
-## 测试与验证
+在 PowerShell 中运行以下命令。使用虚拟环境里的解释器即可，无需修改脚本执行策略。
 
 ```powershell
-# 运行 v0.5 智能体、动态索引、泛化音近匹配、工具注册与护栏单测
-cd E:\live-pilot
-python -m unittest tests.test_v05_agent -v
-
-# 运行独立指针相关隔离测试（浏览器用例需本机 Chrome）
-python -m unittest tests.test_screen_agent tests.test_pointer_continuation tests.test_independent_pointer -v
-
-# 早期接管测试依赖 Python 3.13+（os.path.isreserved）
-C:\Python314\python.exe -m unittest tests.test_phase0c_takeover -v
+git clone https://github.com/fxyno1/live-pilot.git
+Set-Location live-pilot
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m live_pilot.skydive_overlay_app
 ```
 
-`tests/data/generalization_cases.json` 保存独立泛化测试数据（含虚构软件名），与业务实现严格分离。`scripts/v03_live_accept.py` 为历史真机验收脚本，不属于上面的隔离测试。
+建议通过上面的模块入口启动。`LivePilot.pyw` 目前引用开发机的固定解释器路径，其他电脑直接双击可能失败。基础依赖不包含模型权重和完整语音环境，可以先使用文字输入。
 
-## 早期宿主与 MCP 集成（Phase 0B）
+### 2. 选择决策模型
 
-统一单实例 Live Pilot 宿主、本地 IPC、薄 MCP stdio 适配器、8 态任务状态机、可插拔后端抽象与 Phase 0B 离线/竞态回归套件。
+打开浮层的设置，选择一种模型来源并保存。
 
-### 目录结构
+| 来源 | 需要准备 |
+| --- | --- |
+| 本地 Ollama | 启动 Ollama，准备支持工具调用的模型，在设置中选择匹配的模型名。代码默认值是 `gemma4:e2b`。 |
+| 云端 API | 填写兼容 OpenAI 接口的服务地址、模型名和自己的 API Key。需要看图时，选择支持图像输入的模型并启用视觉。 |
 
-- `live_pilot/protocol.py`：8 态任务状态机（`created / running / waiting_approval / paused / cancelling / cancelled / succeeded / failed`）、合法转移表、`TaskVersion` 四元组版本锁、`EvidenceReport` 模型。
-- `live_pilot/backend.py`：`ExecutionBackend` 统一抽象、`BackendCapability`（Level 1 / 2 / 3 能力分级）、独立 `WindowObserver`、以及为后续预留的 `GroundingProvider`（本地快定位）与 `RealtimeDecisionBackend`（独立实时视觉决策后端）接口。
-- `live_pilot/host.py`：单实例 Windows Named Mutex（`SingleInstanceGuard`）、单桌面互斥锁、版本与焦点拦截器、本地审批与急停/人工接管恢复权限控制、独立证据校验。
-- `live_pilot/ipc.py`：同用户受限本地 loopback IPC（256-bit 随机令牌 + `icacls` 限制文件权限）。
-- `live_pilot/mcp_server.py`：薄 MCP stdio 适配器（暴露 7 个工具，日志严格写 `stderr`，通过本地 IPC 连接唯一宿主）。
-- `live_pilot/backends/icode_dive_sidecar.py`：原版 `D:\iCode Dive\resources\sidecar\icode-dive-sidecar.exe` 适配器（Level 2，支持完全离线隔离参数及 `--grounding-url` 预留）。
-- `live_pilot/backends/race_harness.py`：可控延迟与乱序竞态测试桩（Level 3）与合成窗口状态观测器。
-- `tests/`：单元、IPC/MCP 进程集成、原版 `iCode Dive` 离线集成、Phase 0B 回归与 Phase 0B.1 多线程/GBK 复现回归测试（共 32 项）。
+先试一条只读指令。如果模型没有响应，检查服务地址、模型名、工具调用支持和认证信息。使用中文界面时，OCR 缺字也可能与 Windows 语言组件有关。
 
-### 宿主启动与测试命令
+## 语音输入
+
+语音为可选功能。开麦前需要可用的录音设备、Windows 麦克风权限和以下额外依赖。
+
+- **语音活动检测**使用外部 MiniSkydive 工程的 `skydive_agent`。仓库未包含该工程。已有兼容源码时，在同一虚拟环境安装它及所需的 VAD 依赖。
+- **SenseVoice** 使用 `sherpa-onnx`，读取 `%LOCALAPPDATA%\MiniSkydive\models\sensevoice\` 中的 `model.int8.onnx` 和 `tokens.txt`。
+- **faster-whisper** 使用 `faster-whisper` 包。模型缓存位于 `LIVE_PILOT_ASR_DIR` 指定目录下的 `faster-whisper-cache`，默认根目录为 `D:\LivePilotModels`。GPU 推理还需匹配的 CUDA 运行库。
+
+下例中的 MiniSkydive 路径需换成你自己的源码目录。环境变量需在启动应用前设置。
 
 ```powershell
-# 早期宿主回归需要原开发机的测试环境和外部依赖
-cd E:\live-pilot
-$env:PYTHONUTF8 = "0"
-python -W default -m unittest tests.test_phase0b_regressions tests.test_phase0b1_codex_repros -v
-
-# 手动启动单实例宿主（Phase 0B 限定离线 mock provider + mock bridge，独立数据目录）
-python -m live_pilot.run_host --provider mock --model mock-live --bridge mock --data-dir E:\live-pilot-p0\data\host_mock
-
-# 在外部 Agent（如 DSH / Codex）中作为 MCP stdio server 配置
-python -m live_pilot.mcp_server --descriptor E:\live-pilot-p0\runtime\host_ipc.json --client-name dsh
+$env:LIVE_PILOT_ASR_DIR = Join-Path $env:LOCALAPPDATA 'LivePilot\models'
+.\.venv\Scripts\python.exe -m pip install -e 'C:\path\to\MiniSkydive'
+.\.venv\Scripts\python.exe -m pip install sherpa-onnx silero-vad faster-whisper
 ```
+
+默认混合策略会根据本地模型和硬件选择后端。安装 Python 包不等于已经备好模型。具体检测条件见 [asr_engine.py](live_pilot/asr_engine.py)。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    A[文字或本地语音转写] --> B[对话与任务状态]
+    B --> C[AgentBrain]
+    C <--> D[本地或云端模型]
+    C --> E[工具注册与执行检查]
+    E --> F[Windows 窗口和控件]
+    F --> G[截图 / OCR / 控件状态]
+    G --> C
+    C --> H[回复或请求澄清]
+```
+
+| 代码入口 | 负责什么 |
+| --- | --- |
+| [浮层](live_pilot/skydive_overlay_app.py) · [对话](live_pilot/conversation_state.py) | 接收指令，处理语音续说、纠正和打断。 |
+| [决策](live_pilot/agent_brain.py) · [工具](live_pilot/tool_registry.py) | 组织上下文，调用工具，根据执行证据判断任务是否完成。 |
+| [桌面状态](live_pilot/desktop_state.py) · [定位](live_pilot/visual_targets.py) | 跟踪观测帧、窗口与目标坐标。 |
+| [独立指针](live_pilot/visual_mouse.py) · [输入](live_pilot/independent_input.py) | 通过目标窗口消息和可用的控件接口执行操作。 |
+| [循环保护](live_pilot/loop_guard.py) · [实例管理](live_pilot/instance_guard.py) | 限制重复动作，检查并发实例冲突。 |
+
+## 隐私与控制
+
+- **停止操作**可以双击 Esc 或使用停止按钮。已提交给其他应用的操作可能已经生效。遇到结果未知时，请先核对目标应用再重试。
+- **独立指针**由浮层绘制。部分应用会拒绝后台消息，输入框也可能要求前台焦点。激活窗口会改变桌面前台，建议先离开敏感输入框。
+- **云端数据**可能包含指令、转写文本、窗口标题、工具结果和屏幕内容。启用云端视觉时，截图可能发送给所选服务商。请先关闭不希望共享的页面。
+- **本机文件**包括 `%USERPROFILE%\.live_pilot\settings.json`（可能含密钥）、该目录下的 `logs\` 和 `runtime\`。不要上传这些文件、浏览器用户目录、个人录音或未脱敏截图。
+
+## 开发与测试
+
+在仓库根目录运行以下命令，检查对话、浏览器输入、实例隔离、完成核验与重复操作保护。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v tests.test_v066_guards tests.test_v067_completion_and_speed tests.test_v068_voice_dialogue_browser_input
+```
+
+部分测试依赖 Windows、本机模型或开发机目录。缺少条件时请区分跳过与通过。早期脚本可能启动真实应用或依赖指定盘符，执行前先阅读代码。不要在使用个人桌面时并行运行实机演示。
+
+仓库还保留了早期 [独立宿主](live_pilot/run_host.py) 和 [MCP 服务](live_pilot/mcp_server.py)。普通桌面使用无需单独启动这些组件。
+
+提交前运行 `git status --short` 和 `git diff --cached`，只暂存需要公开的文件。报告问题时请附系统版本、模型类型、复现步骤和脱敏后的错误提示。
