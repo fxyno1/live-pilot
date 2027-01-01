@@ -10,9 +10,11 @@
 
 [Quick start](#quick-start) · [Share a test result](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-![An illustrated example of the Pilot pointer selecting the sunset image](docs/pilot-demo.gif)
+**“Show me where to download this repository as a ZIP.”**
 
-*Illustration using the project’s pointer renderer. The example uses a mock gallery. Image-based tasks require a vision model.*
+![Live Pilot opens Code and points to Download ZIP on GitHub](docs/pilot-demo.gif)
+
+*Scripted Chrome demo using Live Pilot’s browser input and pointer renderer. Motion slowed for clarity.*
 
 [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 

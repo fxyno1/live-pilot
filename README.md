@@ -10,9 +10,11 @@
 
 [快速开始](#快速开始) · [反馈一次试用结果](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-![操作示意，Pilot 指针移向日落图片并选中](docs/pilot-demo.gif)
+**“帮我找一下，这个仓库在哪下载 ZIP？”**
 
-*动画使用项目的指针渲染器和模拟图库绘制。按画面内容选图需要支持视觉的模型。*
+![Live Pilot 展开 GitHub 的 Code 菜单并指向 Download ZIP](docs/pilot-demo.gif)
+
+*在 Chrome 实机页面上用脚本调用 Live Pilot 的浏览器输入和指针渲染功能，放慢指针动作以便观看。*
 
 [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 
