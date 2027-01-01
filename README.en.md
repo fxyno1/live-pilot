@@ -10,11 +10,11 @@
 
 [Quick start](#quick-start) · [Share a test result](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-**“Show me where to download this repository as a ZIP.”**
+**“Click in the blank Notepad window and introduce yourself in Chinese and English, one line each. Leave it unsaved.”**
 
-![Live Pilot opens Code and points to Download ZIP on GitHub](docs/pilot-demo.gif)
+![Live Pilot clicks into Windows Notepad, writes a bilingual introduction and reports back](docs/live-pilot-notepad.gif)
 
-*Scripted Chrome demo using Live Pilot’s browser input and pointer renderer. Motion slowed for clarity.*
+*Real-time recording of a development build. Notepad was already open. DeepSeek Flash chose the actions and wrote both lines in response to one text prompt.*
 
 [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 

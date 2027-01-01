@@ -10,11 +10,11 @@
 
 [快速开始](#快速开始) · [反馈一次试用结果](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-**“帮我找一下，这个仓库在哪下载 ZIP？”**
+**“请点击空白记事本，用中英双语分行写一段简短的自我介绍，不保存。”**
 
-![Live Pilot 展开 GitHub 的 Code 菜单并指向 Download ZIP](docs/pilot-demo.gif)
+![Live Pilot 在 Windows 记事本中点击、写下中英文自我介绍并回复](docs/live-pilot-notepad.gif)
 
-*在 Chrome 实机页面上用脚本调用 Live Pilot 的浏览器输入和指针渲染功能，放慢指针动作以便观看。*
+*开发版原速实录。记事本已提前打开。Live Pilot 收到这条文字指令后，通过 DeepSeek Flash 自主选择操作、生成两行介绍并输入记事本。*
 
 [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 
