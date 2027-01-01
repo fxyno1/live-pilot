@@ -61,12 +61,22 @@ from .screen_agent import (
     enable_dpi_awareness,
     get_primary_screen_size,
     parse_screen_command,
+    register_overlay_hwnd,
+    unregister_overlay_hwnd,
 )
 from .session_logger import SessionLogger
 from .settings_dialog import SettingsDialog
 from .task_controller import UnifiedInputSubmitter
 from .tool_registry import CORE_TOOL_NAMES, ToolRegistry, build_default_tool_registry
 from .visual_mouse import SkydiveVisualMouseDriver
+from .win11_fluent import (
+    FluentButton,
+    FluentTheme,
+    apply_win11_window_style,
+    build_fluent_theme,
+    render_fluent_caption_rgba,
+    render_rounded_surface_image,
+)
 
 TRANSPARENT_KEY = "#010203"
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -78,21 +88,12 @@ WS_EX_NOACTIVATE = 0x08000000
 LWA_COLORKEY = 0x00000001
 
 FONT = "Microsoft YaHei UI"
-BAR_BG = "#111622"
-BAR_BORDER = "#2A3548"
-INPUT_BG = "#1B2335"
+_DEFAULT_THEME = build_fluent_theme(mode="auto")
+BAR_BG = _DEFAULT_THEME.surface
+BAR_BORDER = _DEFAULT_THEME.surface_border
+INPUT_BG = _DEFAULT_THEME.input_bg
 
-STATE_COLORS = {
-    "idle": "#34D399",
-    "thinking": "#38BDF8",
-    "hover": "#38BDF8",
-    "located": "#22D3EE",
-    "click": "#0EA5E9",
-    "success": "#22C55E",
-    "waiting": "#F59E0B",
-    "failed": "#EF4444",
-    "stopped": "#EF4444",
-}
+STATE_COLORS = dict(_DEFAULT_THEME.state_colors)
 
 
 def _apply_click_through_and_hide_from_capture(hwnd: int, *, click_through: bool) -> bool:
@@ -111,7 +112,9 @@ def _apply_click_through_and_hide_from_capture(hwnd: int, *, click_through: bool
         except Exception:
             pass
     try:
-        return bool(u.SetWindowDisplayAffinity(ctypes.wintypes.HWND(hwnd), ctypes.wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)))
+        # Keep overlay visible to user screenshots/recordings (WDA_NONE);
+        # screen_agent.capture_screen() temporarily applies WDA_EXCLUDEFROMCAPTURE during its own grab.
+        return register_overlay_hwnd(hwnd, default_visible=True)
     except Exception:
         return False
 
@@ -305,6 +308,12 @@ class SkydiveOverlayApp:
         self._annotations: List[Dict[str, Any]] = []
         self._caption_ids: List[int] = []
         self._caption_expiry = 0.0
+        self._aa_caption_win: Optional[Any] = None
+        self._aa_caption_state: Optional[Dict[str, Any]] = None
+        self._theme: FluentTheme = build_fluent_theme(mode="auto")
+        self._bar_collapsed: bool = False
+        self._placeholder_text: str = "说点什么，或直接输入指令…"
+        self._entry_has_placeholder: bool = False
 
         self._build_bar()
         self._build_overlay()
@@ -416,6 +425,11 @@ class SkydiveOverlayApp:
             ah = int(getattr(aa_cur, "hwnd", 0) or 0)
             if ah:
                 hwnds.append(ah)
+        aa_cap = getattr(self, "_aa_caption_win", None)
+        if aa_cap is not None:
+            ch = int(getattr(aa_cap, "hwnd", 0) or 0)
+            if ch:
+                hwnds.append(ch)
         for ann in getattr(self, "_annotations", ()) or ():
             for k in ("aa_stroke_win", "aa_label_win"):
                 w = ann.get(k)
@@ -482,79 +496,283 @@ class SkydiveOverlayApp:
     def _cb_clear_annotations(self) -> None:
         self.ui_q.put(("clear_annotations", None, None))
 
+    def _bind_fluent_hover(
+        self,
+        widget: tk.Widget,
+        *,
+        bg_idle: str,
+        bg_hover: str,
+        fg_idle: Optional[str] = None,
+        fg_hover: Optional[str] = None,
+        state_fn: Optional[Any] = None,
+    ) -> None:
+        def _enter(_e: Any) -> None:
+            if state_fn is not None:
+                bi, bh, fi, fh = state_fn()
+            else:
+                bi, bh, fi, fh = bg_idle, bg_hover, fg_idle, fg_hover
+            kw: Dict[str, Any] = {"bg": bh}
+            if fh is not None:
+                kw["fg"] = fh
+            try:
+                widget.configure(**kw)
+            except Exception:
+                pass
+
+        def _leave(_e: Any) -> None:
+            if state_fn is not None:
+                bi, bh, fi, fh = state_fn()
+            else:
+                bi, bh, fi, fh = bg_idle, bg_hover, fg_idle, fg_hover
+            kw: Dict[str, Any] = {"bg": bi}
+            if fi is not None:
+                kw["fg"] = fi
+            try:
+                widget.configure(**kw)
+            except Exception:
+                pass
+
+        widget.bind("<Enter>", _enter)
+        widget.bind("<Leave>", _leave)
+
+    def _set_entry_placeholder(self) -> None:
+        try:
+            if self.entry.get():
+                return
+            self._entry_has_placeholder = True
+            self.entry.configure(fg=self._theme.text_placeholder)
+            self.entry.insert(0, self._placeholder_text)
+        except Exception:
+            pass
+
+    def _clear_entry_placeholder(self) -> None:
+        try:
+            if self._entry_has_placeholder:
+                self._entry_has_placeholder = False
+                self.entry.delete(0, "end")
+                self.entry.configure(fg=self._theme.text_primary)
+        except Exception:
+            pass
+
+    def _on_entry_focus_in(self, _e: Any = None) -> None:
+        self._clear_entry_placeholder()
+        self._entry_focused = True
+        redraw = getattr(self, "_redraw_entry_box", None)
+        if callable(redraw):
+            redraw()
+
+    def _on_entry_focus_out(self, _e: Any = None) -> None:
+        self._entry_focused = False
+        redraw = getattr(self, "_redraw_entry_box", None)
+        if callable(redraw):
+            redraw()
+        self._set_entry_placeholder()
+
+    def _toggle_bar_collapse(self) -> None:
+        self._bar_collapsed = not bool(getattr(self, "_bar_collapsed", False))
+        sp = self._sp
+        th = self._theme
+        try:
+            cx = int(self.root.winfo_x()) + int(self.root.winfo_width()) // 2
+            bottom_y = int(self.root.winfo_y()) + int(self.root.winfo_height())
+        except Exception:
+            cx = self.screen_w // 2
+            bottom_y = self.screen_h - sp(60)
+        if self._bar_collapsed:
+            if self.entry_wrap.winfo_ismapped():
+                self.entry_wrap.pack_forget()
+            if self.settings_btn.winfo_ismapped():
+                self.settings_btn.pack_forget()
+            self.collapse_btn.configure(text=th.glyph("expand"))
+            new_w = min(sp(272), self.screen_w - sp(32))
+            new_h = sp(44)
+        else:
+            self.collapse_btn.configure(text=th.glyph("collapse"))
+            if not self.settings_btn.winfo_ismapped():
+                self.settings_btn.pack(side="right", before=self.collapse_btn, padx=sp(2), pady=sp(7))
+            if not self.entry_wrap.winfo_ismapped():
+                self.entry_wrap.pack(side="left", fill="x", expand=True, padx=(sp(6), sp(6)), pady=sp(7))
+            new_w = min(max(sp(460), min(sp(610), self.screen_w - sp(40))), sp(640))
+            new_h = sp(48)
+        nx = max(12, min(self.screen_w - new_w - 12, cx - new_w // 2))
+        ny = max(12, min(self.screen_h - new_h - 12, bottom_y - new_h))
+        self.root.geometry(f"{new_w}x{new_h}+{nx}+{ny}")
+        self._reposition_aa_caption()
+
     def _build_bar(self) -> None:
         r = self.root
         sp = self._sp
+        th = self._theme
         r.title("Live Pilot")
         r.overrideredirect(True)
         r.attributes("-topmost", True)
-        r.configure(bg=BAR_BG)
+        try:
+            r.attributes("-alpha", th.window_alpha)
+        except Exception:
+            pass
+        r.configure(bg=th.surface)
 
-        bar = tk.Frame(r, bg=BAR_BG, highlightthickness=1, highlightbackground=BAR_BORDER)
+        bar = tk.Frame(r, bg=th.surface, highlightthickness=0, bd=0)
         bar.pack(fill="both", expand=True)
         bar.bind("<ButtonPress-1>", self._drag_start)
         bar.bind("<B1-Motion>", self._drag_move)
         self.bar_frame = bar
 
-        self.dot_lbl = tk.Label(bar, text="●", fg="#34D399", bg=BAR_BG, font=("Segoe UI", 12, "bold"))
-        self.dot_lbl.pack(side="left", padx=(sp(12), sp(4)))
+        self.dot_lbl = tk.Label(
+            bar, text="●", fg=th.state_colors["idle"], bg=th.surface, font=("Segoe UI", 9),
+        )
+        self.dot_lbl.pack(side="left", padx=(sp(13), sp(4)))
         self.dot_lbl.bind("<ButtonPress-1>", self._drag_start)
         self.dot_lbl.bind("<B1-Motion>", self._drag_move)
 
-        self.state_lbl = tk.Label(bar, text="就绪", fg="#E2E8F0", bg=BAR_BG, font=(FONT, 9, "bold"), anchor="w")
-        self.state_lbl.pack(side="left", padx=(0, sp(8)))
+        self.state_lbl = tk.Label(
+            bar, text="就绪", fg=th.text_secondary, bg=th.surface, font=(th.ui_font, 9), anchor="w",
+        )
+        self.state_lbl.pack(side="left", padx=(0, sp(4)))
         self.state_lbl.bind("<ButtonPress-1>", self._drag_start)
         self.state_lbl.bind("<B1-Motion>", self._drag_move)
 
-        # Pack right-side controls outside-in
-        tk.Button(
-            bar, text="✕", command=self.shutdown,
-            bg="#1E293B", fg="#FDA4AF", activebackground="#334155",
-            relief="flat", font=("Segoe UI", 9, "bold"), padx=sp(8), cursor="hand2",
-        ).pack(side="right", padx=(sp(3), sp(10)), pady=sp(8))
+        # Right-side Win11 Fluent rounded chrome buttons (outside-in)
+        btn_h = sp(32)
+        btn_r = sp(6)
+        icon_px = sp(13)
+        icon_px_sm = sp(11.5)
+        txt_px = sp(12)
 
-        tk.Button(
-            bar, text="⚙", command=self._open_settings,
-            bg="#1E293B", fg="#CBD5E1", activebackground="#334155",
-            relief="flat", font=("Segoe UI", 10), padx=sp(8), cursor="hand2",
-        ).pack(side="right", padx=sp(3), pady=sp(8))
-
-        self.mic_btn = tk.Button(
-            bar, text="🎙 开麦", command=self._toggle_mic,
-            bg="#1E293B", fg="#E2E8F0", activebackground="#334155",
-            relief="flat", font=(FONT, 9, "bold"), padx=sp(9), cursor="hand2",
+        self.close_btn = FluentButton(
+            bar, text=th.glyph("close"), command=self.shutdown,
+            bg=th.btn_bg, hover_bg=th.close_hover_bg, active_bg=th.close_hover_bg,
+            fg=th.btn_muted_fg, hover_fg=th.close_hover_fg,
+            parent_bg=th.surface, radius=btn_r, padx=sp(10), pady=sp(6),
+            min_w=sp(32), min_h=btn_h, font_size_px=icon_px_sm,
+            icon_font_path=th.icon_font_path, is_icon=True,
         )
-        self.mic_btn.pack(side="right", padx=sp(3), pady=sp(8))
+        self.close_btn.pack(side="right", padx=(sp(2), sp(8)), pady=sp(7))
 
-        self.stop_btn = tk.Button(
-            bar, text="■ 停", command=lambda: self.freeze("button"),
-            bg="#EF4444", fg="#FFFFFF", activebackground="#DC2626",
-            relief="flat", font=(FONT, 9, "bold"), padx=sp(8), cursor="hand2",
+        self.collapse_btn = FluentButton(
+            bar, text=th.glyph("collapse"), command=self._toggle_bar_collapse,
+            bg=th.btn_bg, hover_bg=th.btn_hover, active_bg=th.btn_active,
+            fg=th.btn_muted_fg, hover_fg=th.btn_fg,
+            parent_bg=th.surface, radius=btn_r, padx=sp(9), pady=sp(6),
+            min_w=sp(30), min_h=btn_h, font_size_px=icon_px_sm,
+            icon_font_path=th.icon_font_path, is_icon=True,
+        )
+        self.collapse_btn.pack(side="right", padx=sp(1), pady=sp(7))
+
+        self.settings_btn = FluentButton(
+            bar, text=th.glyph("settings"), command=self._open_settings,
+            bg=th.btn_bg, hover_bg=th.btn_hover, active_bg=th.btn_active,
+            fg=th.btn_muted_fg, hover_fg=th.btn_fg,
+            parent_bg=th.surface, radius=btn_r, padx=sp(9), pady=sp(6),
+            min_w=sp(32), min_h=btn_h, font_size_px=icon_px,
+            icon_font_path=th.icon_font_path, is_icon=True,
+        )
+        self.settings_btn.pack(side="right", padx=sp(1), pady=sp(7))
+
+        self.mic_btn = FluentButton(
+            bar, text=th.glyph("mic"), command=self._toggle_mic,
+            bg=th.btn_bg, hover_bg=th.btn_hover, active_bg=th.btn_active,
+            fg=th.btn_fg, hover_fg=th.accent,
+            parent_bg=th.surface, radius=btn_r, padx=sp(10), pady=sp(6),
+            min_w=sp(32), min_h=btn_h, font_size_px=icon_px,
+            icon_font_path=th.icon_font_path, is_icon=True,
+            state_fn=lambda: (
+                (th.mic_active_bg, th.mic_active_hover, th.mic_active_fg, th.mic_active_fg)
+                if self.mic_stop is not None
+                else (th.btn_bg, th.btn_hover, th.btn_fg, th.accent)
+            ),
+        )
+        self.mic_btn.pack(side="right", padx=sp(2), pady=sp(7))
+
+        self.stop_btn = FluentButton(
+            bar, text="■ 停止", command=lambda: self.freeze("button"),
+            bg=th.stop_bg, hover_bg=th.stop_hover, active_bg=th.stop_hover,
+            fg=th.stop_fg, hover_fg=th.stop_hover_fg,
+            parent_bg=th.surface, radius=btn_r, padx=sp(11), pady=sp(5),
+            min_h=btn_h, font_size_px=txt_px,
+            state_fn=lambda: (
+                (th.resume_bg, th.resume_hover, th.resume_fg, th.resume_fg)
+                if self.gate.frozen
+                else (th.stop_bg, th.stop_hover, th.stop_fg, th.stop_hover_fg)
+            ),
         )
 
         # Shown ONLY when Windows UIPI blocks interaction with an elevated (Administrator) window.
-        self.admin_btn = tk.Button(
-            bar, text="🛡 提权重启", command=self._restart_as_admin,
-            bg="#B45309", fg="#FFFFFF", activebackground="#92400E",
-            relief="flat", font=(FONT, 9, "bold"), padx=sp(8), cursor="hand2",
+        self.admin_btn = FluentButton(
+            bar, text="提权重启", command=self._restart_as_admin,
+            bg=th.admin_bg, hover_bg=th.admin_hover, active_bg=th.admin_hover,
+            fg=th.admin_fg, hover_fg=th.admin_fg,
+            parent_bg=th.surface, radius=btn_r, padx=sp(11), pady=sp(5),
+            min_h=btn_h, font_size_px=txt_px,
         )
+
+        # Center Win11 Fluent rounded input box with 2px bottom focus accent bar + inline rounded send icon
+        self._entry_focused = False
+        box_h = sp(34)
+        entry_canvas = tk.Canvas(bar, height=box_h, bg=th.surface, bd=0, highlightthickness=0)
+        entry_canvas.pack(side="left", fill="x", expand=True, padx=(sp(6), sp(6)), pady=sp(7))
+        self.entry_wrap = entry_canvas
+
+        entry_row = tk.Frame(entry_canvas, bg=th.input_bg, bd=0)
+        self.send_btn = FluentButton(
+            entry_row, text=th.glyph("send"), command=self.submit,
+            bg=th.input_bg, hover_bg=th.btn_hover, active_bg=th.btn_active,
+            fg=th.btn_muted_fg, hover_fg=th.accent,
+            parent_bg=th.input_bg, radius=sp(5), padx=sp(7), pady=sp(4),
+            min_w=sp(26), min_h=sp(24), font_size_px=icon_px_sm,
+            icon_font_path=th.icon_font_path, is_icon=True,
+        )
+        self.send_btn.pack(side="right", padx=(sp(2), 0))
 
         self.entry = tk.Entry(
-            bar, bg=INPUT_BG, fg="#F8FAFC", insertbackground="#38BDF8",
-            relief="flat", font=(FONT, 10),
+            entry_row, bg=th.input_bg, fg=th.text_primary, insertbackground=th.accent,
+            relief="flat", bd=0, highlightthickness=0, font=(th.ui_font, 10),
         )
-        self.entry.pack(side="left", fill="x", expand=True, padx=sp(6), pady=sp(9), ipady=sp(4))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(sp(4), sp(2)))
         self.entry.bind("<Return>", lambda _e: self.submit())
         self.entry.bind("<Escape>", lambda _e: self.freeze("esc"))
+        self.entry.bind("<FocusIn>", self._on_entry_focus_in)
+        self.entry.bind("<FocusOut>", self._on_entry_focus_out)
+        self.entry.bind("<KeyPress>", lambda _e: self._clear_entry_placeholder())
+        self._set_entry_placeholder()
 
-        bar_w = min(max(580, self.screen_w - sp(40)), sp(820))
-        bar_h = sp(54)
+        _ebg_id = entry_canvas.create_image(0, 0, anchor="nw")
+        _erow_id = entry_canvas.create_window(sp(6), box_h // 2 - 1, anchor="w", window=entry_row)
+        self._entry_bg_photo: Any = None
+
+        def _redraw_entry_box(_e: Any = None) -> None:
+            from PIL import ImageTk as _ImgTk
+            cw = entry_canvas.winfo_width()
+            ch = entry_canvas.winfo_height()
+            if cw < 24 or ch < 12:
+                return
+            img = render_rounded_surface_image(
+                cw, ch,
+                bg_hex=th.input_bg,
+                parent_bg_hex=th.surface,
+                border_hex=th.input_border,
+                accent_bottom_hex=th.input_underline_focus if self._entry_focused else th.input_underline_idle,
+                accent_bottom_px=max(2, sp(2)) if self._entry_focused else 1,
+                radius=sp(6),
+                ss=2,
+            )
+            self._entry_bg_photo = _ImgTk.PhotoImage(img)
+            entry_canvas.itemconfigure(_ebg_id, image=self._entry_bg_photo)
+            entry_canvas.coords(_erow_id, sp(6), ch // 2 - 1)
+            entry_canvas.itemconfigure(_erow_id, width=max(40, cw - sp(12)), height=max(16, ch - sp(8)))
+
+        self._redraw_entry_box = _redraw_entry_box
+        entry_canvas.bind("<Configure>", _redraw_entry_box)
+
+        bar_w = min(max(sp(460), min(sp(610), self.screen_w - sp(40))), sp(640))
+        bar_h = sp(48)
         bx = max(16, (self.screen_w - bar_w) // 2)
-        by = max(24, self.screen_h - bar_h - sp(62))
+        by = max(24, self.screen_h - bar_h - sp(60))
         r.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
         r.update_idletasks()
         self.bar_hwnd = int(ctypes.windll.user32.GetParent(r.winfo_id()) or r.winfo_id()) if sys.platform == "win32" else 0
         _apply_click_through_and_hide_from_capture(self.bar_hwnd, click_through=False)
+        apply_win11_window_style(self.bar_hwnd, th)
 
     def _build_overlay(self) -> None:
         ov = tk.Toplevel(self.root)
@@ -585,6 +803,9 @@ class SkydiveOverlayApp:
                         render_aa_cursor_bgra_cached(angle_rad=0.0, scale=scale0, click_ring_prog=None, ss=4)
                     except Exception:
                         pass
+                aa_cap = LayeredAlphaSpriteWindow(self.overlay_hwnd)
+                if aa_cap.available:
+                    self._aa_caption_win = aa_cap
             except Exception:
                 self._aa_cursor_win = None
                 self._aa_cursor_ok = False
@@ -606,6 +827,7 @@ class SkydiveOverlayApp:
         nx = event.x_root - self._drag_origin[0]
         ny = event.y_root - self._drag_origin[1]
         self.root.geometry(f"+{nx}+{ny}")
+        self._reposition_aa_caption()
 
     def _on_brain_trace(self, trace: AgentTurnTrace) -> None:
         self.agent_traces.append(trace)
@@ -635,18 +857,33 @@ class SkydiveOverlayApp:
 
     def _set_working(self, active: bool, state: str = "thinking") -> None:
         self.working = active
-        col = STATE_COLORS.get(state, "#34D399")
+        th = getattr(self, "_theme", _DEFAULT_THEME)
+        col = th.state_colors.get(state, th.accent)
         self.dot_lbl.configure(fg=col)
+        anchor = getattr(self, "entry_wrap", None) if not getattr(self, "_bar_collapsed", False) else None
+        if anchor is None and not getattr(self, "_bar_collapsed", False):
+            anchor = getattr(self, "entry", None)
+        pack_kw: Dict[str, Any] = {"side": "right", "padx": self._sp(3), "pady": self._sp(7)}
+        if anchor is not None and anchor.winfo_ismapped():
+            pack_kw["before"] = anchor
         if self.gate.frozen:
             self.state_lbl.configure(text="已急停")
-            self.stop_btn.configure(text="恢复", command=self.resume, bg="#F59E0B")
+            self.stop_btn.configure(
+                text="▶ 恢复", command=self.resume,
+                bg=th.resume_bg, fg=th.resume_fg,
+                activebackground=th.resume_hover, activeforeground=th.resume_fg,
+            )
             if not self.stop_btn.winfo_ismapped():
-                self.stop_btn.pack(side="right", before=self.entry, padx=self._sp(3), pady=self._sp(8))
+                self.stop_btn.pack(**pack_kw)
         elif active:
             self.state_lbl.configure(text="执行中…")
-            self.stop_btn.configure(text="■ 停", command=lambda: self.freeze("button"), bg="#EF4444")
+            self.stop_btn.configure(
+                text="■ 停止", command=lambda: self.freeze("button"),
+                bg=th.stop_bg, fg=th.stop_fg,
+                activebackground=th.stop_hover, activeforeground=th.stop_hover_fg,
+            )
             if not self.stop_btn.winfo_ismapped():
-                self.stop_btn.pack(side="right", before=self.entry, padx=self._sp(3), pady=self._sp(8))
+                self.stop_btn.pack(**pack_kw)
         else:
             self.state_lbl.configure(text="就绪")
             if self.stop_btn.winfo_ismapped():
@@ -680,6 +917,7 @@ class SkydiveOverlayApp:
         self._box_items.clear()
         self._caption_ids.clear()
         self._caption_expiry = 0.0
+        self._hide_aa_caption()
 
     def _start_annotation(self, spec: Dict[str, Any], now: float) -> None:
         pts = list(spec.get("points") or [])
@@ -997,25 +1235,135 @@ class SkydiveOverlayApp:
                 ids.extend([br, bt])
             self._box_items.append((ids, exp))
 
+    def _hide_aa_caption(self) -> None:
+        self._aa_caption_state = None
+        cap_win = getattr(self, "_aa_caption_win", None)
+        if cap_win is not None:
+            try:
+                cap_win.hide()
+            except Exception:
+                pass
+
+    def _compute_caption_pos(self, img_w: int, img_h: int) -> Tuple[int, int]:
+        try:
+            bx = int(self.root.winfo_rootx())
+            by = int(self.root.winfo_rooty())
+            bw = max(1, int(self.root.winfo_width()))
+            cx = bx + bw // 2
+        except Exception:
+            cx = self.screen_w // 2
+            by = self.screen_h - self._sp(110)
+        # Compensate for the baked bottom shadow padding (~22 * dpi_scale) so visual card floats ~10px above bar
+        shadow_b = self._sp(22)
+        gap = self._sp(8)
+        x = max(8, min(self.screen_w - img_w - 8, cx - img_w // 2))
+        y = max(8, by - img_h + shadow_b - gap)
+        return x, y
+
+    def _reposition_aa_caption(self) -> None:
+        st = getattr(self, "_aa_caption_state", None)
+        cap_win = getattr(self, "_aa_caption_win", None)
+        if not st or cap_win is None or not cap_win.available:
+            return
+        tx, ty = self._compute_caption_pos(st["w"], st["h"])
+        st["x"] = tx
+        st["y"] = ty
+        cap_win.update_bgra(st["bgra"], st["w"], st["h"], tx, ty, alpha=st.get("last_alpha", 255))
+
+    def _step_aa_caption(self, now: float) -> bool:
+        """Drive smooth fade-in / rise / fade-out of the Win11 Fluent Flyout caption card. Returns True if animating."""
+        st = getattr(self, "_aa_caption_state", None)
+        cap_win = getattr(self, "_aa_caption_win", None)
+        if not st or cap_win is None or not cap_win.available:
+            return False
+        expiry = float(st["expiry"])
+        if now >= expiry:
+            self._hide_aa_caption()
+            return False
+        t_in = now - float(st["show_ts"])
+        fade_in_s = 0.14
+        fade_out_s = 0.22
+        rem = expiry - now
+        if t_in < fade_in_s:
+            p = max(0.0, min(1.0, t_in / fade_in_s))
+            eased = 1.0 - (1.0 - p) ** 3
+            alpha = max(12, int(round(255 * eased)))
+            dy = int(round(self._sp(8) * (1.0 - eased)))
+            anim = True
+        elif rem < fade_out_s:
+            p = max(0.0, min(1.0, rem / fade_out_s))
+            alpha = max(0, int(round(255 * p * p)))
+            dy = int(round(self._sp(4) * (1.0 - p)))
+            anim = True
+        else:
+            alpha = 255
+            dy = 0
+            anim = False
+        if alpha != st.get("last_alpha") or dy != st.get("last_dy"):
+            st["last_alpha"] = alpha
+            st["last_dy"] = dy
+            cap_win.update_bgra(st["bgra"], st["w"], st["h"], st["x"], st["y"] + dy, alpha=alpha)
+        return anim
+
     def _show_caption(self, text: str, state: str = "idle", ttl_s: float = 5.5) -> None:
         for cid in self._caption_ids:
             self.canvas.delete(cid)
         self._caption_ids.clear()
-        if not text.strip():
+        txt = str(text or "").strip()
+        if not txt:
+            self._hide_aa_caption()
             return
-        # Skydive-style crisp white card bubble with dark text (semantic border only on warn/error)
+
+        # Primary path: Win11 Fluent 2x-supersampled per-pixel-alpha Flyout card
+        cap_win = getattr(self, "_aa_caption_win", None)
+        if cap_win is not None and cap_win.available:
+            try:
+                from .aa_overlay import _rgba_to_premultiplied_bgra
+                th = getattr(self, "_theme", _DEFAULT_THEME)
+                img = render_fluent_caption_rgba(
+                    txt, state=state, theme=th, dpi_scale=self.dpi_scale,
+                    max_width_logical=min(560, max(320, int(self.screen_w / max(1.0, self.dpi_scale)) - 80)),
+                    ss=2,
+                )
+                if img is not None:
+                    w, h = img.size
+                    bgra = _rgba_to_premultiplied_bgra(img)
+                    tx, ty = self._compute_caption_pos(w, h)
+                    now_m = time.monotonic()
+                    self._aa_caption_state = {
+                        "bgra": bgra,
+                        "w": w,
+                        "h": h,
+                        "x": tx,
+                        "y": ty,
+                        "show_ts": now_m,
+                        "expiry": now_m + float(ttl_s),
+                        "last_alpha": -1,
+                        "last_dy": -1,
+                    }
+                    self._caption_expiry = now_m + float(ttl_s)
+                    self._step_aa_caption(now_m)
+                    return
+            except Exception:
+                self._hide_aa_caption()
+
+        # Graceful fallback for non-Windows / headless environments
+        th = getattr(self, "_theme", _DEFAULT_THEME)
         is_alert = state in ("failed", "stopped", "waiting")
-        bg = "#FFFFFF"
-        fg = "#0F172A"
-        border = STATE_COLORS.get(state, "#CBD5E1") if is_alert else "#CBD5E1"
+        bg = th.input_bg
+        fg = th.text_primary
+        border = th.state_colors.get(state, th.surface_border) if is_alert else th.surface_border
         cx = self.screen_w // 2
         cy = max(80, int(self.root.winfo_rooty()) - self._sp(34))
         tid = self.canvas.create_text(
-            cx, cy, text=text.strip(), fill=fg, font=(FONT, 11, "bold"),
-            width=min(self._sp(720), self.screen_w - 80), justify="center",
+            cx, cy, text=txt, fill=fg, font=(FONT, 10),
+            width=min(self._sp(560), self.screen_w - 80), justify="left",
         )
         bb = self.canvas.bbox(tid) or (cx - 120, cy - 16, cx + 120, cy + 16)
-        rid = self.canvas.create_rectangle(bb[0] - 18, bb[1] - 10, bb[2] + 18, bb[3] + 10, fill=bg, outline=border, width=2 if is_alert else 1)
+        rid = self.canvas.create_rectangle(
+            bb[0] - 16, bb[1] - 10, bb[2] + 16, bb[3] + 10,
+            fill=bg, outline=border, width=1,
+        )
         self.canvas.tag_lower(rid, tid)
         self._caption_ids = [rid, tid]
         self._caption_expiry = time.monotonic() + ttl_s
@@ -1123,7 +1471,7 @@ class SkydiveOverlayApp:
                         self.state_lbl.configure(text=short)
                 else:
                     self._show_caption(msg, st)
-                self.dot_lbl.configure(fg=STATE_COLORS.get(st, "#34D399"))
+                self.dot_lbl.configure(fg=self._theme.state_colors.get(st, self._theme.accent))
             elif kind == "done":
                 self._set_working(False, "idle")
                 if tok is not None:
@@ -1179,7 +1527,8 @@ class SkydiveOverlayApp:
                 self.canvas.delete(cid)
             self._caption_ids.clear()
 
-        animating = self._cursor_animating(now) or any(
+        cap_animating = self._step_aa_caption(now)
+        animating = self._cursor_animating(now) or cap_animating or any(
             not a.get("final_rendered") for a in self._annotations
         )
         self._set_high_res_timer(animating)
@@ -1191,7 +1540,7 @@ class SkydiveOverlayApp:
         if is_process_elevated():
             return
         btn = getattr(self, "admin_btn", None)
-        entry = getattr(self, "entry", None)
+        entry = getattr(self, "entry_wrap", None) or getattr(self, "entry", None)
         if btn is None:
             return
         try:
@@ -1199,7 +1548,7 @@ class SkydiveOverlayApp:
                 pack_kw: Dict[str, Any] = {
                     "side": "right",
                     "padx": self._sp(3) if hasattr(self, "_sp") else 3,
-                    "pady": self._sp(8) if hasattr(self, "_sp") else 8,
+                    "pady": self._sp(7) if hasattr(self, "_sp") else 7,
                 }
                 if entry is not None:
                     pack_kw["before"] = entry
@@ -1358,11 +1707,20 @@ class SkydiveOverlayApp:
         *,
         asr_meta: Optional[Dict[str, Any]] = None,
     ) -> Optional[threading.Event]:
+        if text_override is None and getattr(self, "_entry_has_placeholder", False):
+            cur_val = self.entry.get().strip()
+            if cur_val == getattr(self, "_placeholder_text", ""):
+                return None
         raw = (text_override if text_override is not None else self.entry.get()).strip()
         if not raw:
             return None
         if text_override is None:
+            self._entry_has_placeholder = False
             self.entry.delete(0, "end")
+            try:
+                self.entry.configure(fg=self._theme.text_primary)
+            except Exception:
+                pass
         if self.gate.frozen:
             self._show_caption("当前处于急停状态，请先点底部「恢复」", "stopped")
             return None
@@ -1536,17 +1894,24 @@ class SkydiveOverlayApp:
             self._tls.token = None
 
     def _toggle_mic(self) -> None:
+        th = self._theme
         if self.mic_stop is not None:
             self.mic_stop.set()
             self.mic_stop = None
-            self.mic_btn.configure(text="🎙 开麦", bg="#1E293B")
+            self.mic_btn.configure(
+                text=th.glyph("mic"), bg=th.btn_bg, fg=th.btn_fg,
+                is_icon=True, font_size_px=self._sp(13),
+            )
             self._show_caption("麦克风已关闭", "idle")
             return
         if self.gate.frozen:
             self._show_caption("请先点「恢复」再开麦", "stopped")
             return
         stop = self.mic_stop = threading.Event()
-        self.mic_btn.configure(text="🔴 监听中", bg="#991B1B")
+        self.mic_btn.configure(
+            text="● 聆听中", bg=th.mic_active_bg, fg=th.mic_active_fg,
+            is_icon=False, font_size_px=self._sp(12),
+        )
         self._show_caption("正在打开麦克风… 开口即可指挥整块屏幕", "thinking")
         threading.Thread(target=self._listen_loop, args=(stop,), daemon=True).start()
 
@@ -1710,7 +2075,11 @@ class SkydiveOverlayApp:
             def _reset():
                 if self.mic_stop is stop:
                     self.mic_stop = None
-                    self.mic_btn.configure(text="🎙 开麦", bg="#1E293B")
+                    th = self._theme
+                    self.mic_btn.configure(
+                        text=th.glyph("mic"), bg=th.btn_bg, fg=th.btn_fg,
+                        is_icon=True, font_size_px=self._sp(13),
+                    )
             self.root.after(0, _reset)
 
     def freeze(self, _reason: str = "") -> None:
@@ -1825,11 +2194,18 @@ class SkydiveOverlayApp:
                             self._aa_cursor_win.close()
                         except Exception:
                             pass
+                    if getattr(self, "_aa_caption_win", None) is not None:
+                        try:
+                            self._aa_caption_win.close()
+                        except Exception:
+                            pass
                     try:
+                        unregister_overlay_hwnd(getattr(self, "overlay_hwnd", 0))
                         self.overlay_win.destroy()
                     except Exception:
                         pass
                     try:
+                        unregister_overlay_hwnd(getattr(self, "bar_hwnd", 0))
                         self.root.destroy()
                     except Exception:
                         pass

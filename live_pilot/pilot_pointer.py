@@ -89,7 +89,8 @@ def _apply_click_through_exstyle(hwnd: int) -> None:
         ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
     )
     try:
-        _user32.SetWindowDisplayAffinity(ctypes.wintypes.HWND(hwnd), ctypes.wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE))
+        from .screen_agent import register_overlay_hwnd
+        register_overlay_hwnd(hwnd, default_visible=True)
     except Exception:
         pass
 
@@ -339,6 +340,12 @@ class PilotOverlay:
 
     def destroy(self) -> None:
         self.hide()
+        try:
+            from .screen_agent import unregister_overlay_hwnd
+            unregister_overlay_hwnd(self._hwnd)
+            unregister_overlay_hwnd(self._box_hwnd)
+        except Exception:
+            pass
         for attr in ("_box_top", "top"):
             win = getattr(self, attr, None)
             if win is not None:

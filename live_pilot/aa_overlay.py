@@ -286,10 +286,9 @@ class LayeredAlphaSpriteWindow:
                 _GWL_EXSTYLE,
                 style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE,
             )
-            self._capture_excluded = bool(self._u32.SetWindowDisplayAffinity(
-                ctypes.wintypes.HWND(self._hwnd),
-                ctypes.wintypes.DWORD(_WDA_EXCLUDEFROMCAPTURE),
-            ))
+            from .screen_agent import register_overlay_hwnd
+            # Keep AA pointer visible to user screenshots/recordings; auto-excluded during internal capture_screen().
+            self._capture_excluded = register_overlay_hwnd(self._hwnd, default_visible=True)
             self._ok = bool(self._hwnd)
         except Exception:
             self._ok = False
@@ -366,7 +365,16 @@ class LayeredAlphaSpriteWindow:
     def hwnd(self) -> int:
         return self._hwnd
 
-    def update_bgra(self, bgra: bytes, w: int, h: int, screen_x: int, screen_y: int) -> bool:
+    def update_bgra(
+        self,
+        bgra: bytes,
+        w: int,
+        h: int,
+        screen_x: int,
+        screen_y: int,
+        *,
+        alpha: int = 255,
+    ) -> bool:
         """Fast path pushing pre-multiplied BGRA bytes via cached DIBSection + `UpdateLayeredWindow(ULW_ALPHA)`."""
         if not self.available or w <= 0 or h <= 0 or not bgra or len(bgra) != w * h * 4:
             return False
@@ -377,7 +385,8 @@ class LayeredAlphaSpriteWindow:
             pt_dst = ctypes.wintypes.POINT(int(screen_x), int(screen_y))
             sz = ctypes.wintypes.SIZE(w, h)
             pt_src = ctypes.wintypes.POINT(0, 0)
-            blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
+            a_byte = max(0, min(255, int(alpha)))
+            blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, a_byte, _AC_SRC_ALPHA)
             ok = bool(self._u32.UpdateLayeredWindow(
                 ctypes.wintypes.HWND(self._hwnd),
                 self._hdc_screen,
@@ -401,13 +410,13 @@ class LayeredAlphaSpriteWindow:
             self._release_dib()
             return False
 
-    def update(self, img: Image.Image, screen_x: int, screen_y: int) -> bool:
+    def update(self, img: Image.Image, screen_x: int, screen_y: int, *, alpha: int = 255) -> bool:
         if not self.available:
             return False
         w, h = img.size
         if w <= 0 or h <= 0:
             return False
-        return self.update_bgra(_rgba_to_premultiplied_bgra(img), w, h, screen_x, screen_y)
+        return self.update_bgra(_rgba_to_premultiplied_bgra(img), w, h, screen_x, screen_y, alpha=alpha)
 
     def hide(self) -> None:
         if not self.available:
@@ -419,6 +428,11 @@ class LayeredAlphaSpriteWindow:
 
     def close(self) -> None:
         self._ok = False
+        try:
+            from .screen_agent import unregister_overlay_hwnd
+            unregister_overlay_hwnd(self._hwnd)
+        except Exception:
+            pass
         self._release_dib()
         try:
             if hasattr(self, "_win") and self._win is not None:

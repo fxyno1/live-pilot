@@ -2,6 +2,19 @@
 
 All notable changes to Live Pilot are documented in this file.
 
+## v0.6.10 — 2027-01-01
+
+### Windows 11 Fluent UI & External Capture Visibility
+- **Windows 11 Fluent Design UI** (`live_pilot/win11_fluent.py`, `live_pilot/skydive_overlay_app.py`, `live_pilot/settings_dialog.py`, `live_pilot/aa_overlay.py`):
+  - Added automatic Windows 11 Light/Dark theme + system Accent Color detection (`AppsUseLightTheme` & `DWM AccentColor`) with native `DwmSetWindowAttribute` rounded corners (`DWMWCP_ROUND`), hairline borders, and seamless dialog titlebars.
+  - Upgraded the floating companion bar to a sleek Win11 bar with official `Segoe Fluent Icons`, 2×-supersampled anti-aliased rounded `FluentButton` controls, rounded text inputs with 2 px bottom focus accent underlines, placeholder hint, and a one-click collapse/expand mini-pill toggle.
+  - Upgraded reply & status bubbles from 1-bit Tk colorkey rectangles to 2×-supersampled per-pixel-alpha Win11 Fluent Flyout cards (`LayeredAlphaSpriteWindow` with hardware-accelerated fade-in/rise/fade-out, Regular `Microsoft YaHei UI` typography, 1.48× line height, pixel-accurate CJK/Latin wrapping, and semantic badge icons).
+  - Redesigned the Settings dialog to match Windows 11 `SettingsCard` layout with rounded segmented controls, rounded preset pills (auto-detecting active presets including `/v1` suffix variants), crisp `Segoe Fluent Icons` checkboxes, and a supersampled Live Pilot app icon.
+- **External screenshot & screen-recording visibility** (`live_pilot/screen_agent.py`, `live_pilot/skydive_overlay_app.py`, `live_pilot/aa_overlay.py`, `live_pilot/pilot_pointer.py`):
+  - Replaced permanent `WDA_EXCLUDEFROMCAPTURE` with `register_overlay_hwnd()` / `temporarily_exclude_overlays()` so overlays stay `WDA_NONE` (100% visible in `Win+Shift+S`, WeChat/QQ screenshots, OBS, and external recorders) and temporarily exclude themselves only during Live Pilot's own ~40 ms `capture_screen()` grab (zero VLM/OCR self-pollution, zero visual flicker).
+- **Tests**:
+  - Added `tests/test_capture_visibility.py` (including live Win32 Tk external-visible / internal-excluded verification) and `tests/test_win11_fluent.py`.
+
 ## v0.6.9 — 2027-01-01
 
 ### Universal Skydive-style input & coordinate fixes

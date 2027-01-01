@@ -28,10 +28,12 @@ import hashlib
 import io
 import os
 import re
+import threading
 import time
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image, ImageGrab
@@ -469,9 +471,107 @@ class ExecutionResult:
     chars_sent: int = 0
 
 
+_WDA_NONE = 0x00000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_OVERLAY_CAPTURE_LOCK = threading.RLock()
+_OVERLAY_CAPTURE_HWNDS: Set[int] = set()
+_OVERLAY_EXCLUDE_DEPTH = 0
+
+
+def _set_hwnd_display_affinity(hwnd: int, affinity: int) -> bool:
+    if os.name != "nt" or not hwnd or _user32 is None:
+        return False
+    try:
+        return bool(
+            _user32.SetWindowDisplayAffinity(
+                ctypes.wintypes.HWND(int(hwnd)),
+                ctypes.wintypes.DWORD(int(affinity)),
+            )
+        )
+    except Exception:
+        return False
+
+
+def _dwm_flush() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.dwmapi.DwmFlush()
+    except Exception:
+        pass
+
+
+def register_overlay_hwnd(hwnd: int, *, default_visible: bool = True) -> bool:
+    """Register an overlay HWND so it stays visible to user screenshots/recordings
+    while temporarily excluding itself from Live Pilot's own `capture_screen()`.
+    """
+    h = int(hwnd or 0)
+    if not h:
+        return False
+    with _OVERLAY_CAPTURE_LOCK:
+        _OVERLAY_CAPTURE_HWNDS.add(h)
+        target = _WDA_EXCLUDEFROMCAPTURE if (_OVERLAY_EXCLUDE_DEPTH > 0 or not default_visible) else _WDA_NONE
+        return _set_hwnd_display_affinity(h, target)
+
+
+def unregister_overlay_hwnd(hwnd: int) -> None:
+    """Remove a destroyed overlay HWND from temporary capture exclusion."""
+    h = int(hwnd or 0)
+    if not h:
+        return
+    with _OVERLAY_CAPTURE_LOCK:
+        _OVERLAY_CAPTURE_HWNDS.discard(h)
+
+
+def list_registered_overlay_hwnds() -> List[int]:
+    with _OVERLAY_CAPTURE_LOCK:
+        return sorted(_OVERLAY_CAPTURE_HWNDS)
+
+
+@contextmanager
+def temporarily_exclude_overlays() -> Iterator[None]:
+    """Hide registered Live Pilot overlays from DWM capture only while taking our own frame.
+
+    The physical monitor still shows the overlays uninterrupted (WDA_EXCLUDEFROMCAPTURE only
+    affects capture APIs), and WDA_NONE is always restored in `finally:` so user screenshots
+    (Win+Shift+S, WeChat, QQ) and screen recorders (OBS, PyAV, etc.) capture Live Pilot live.
+    """
+    global _OVERLAY_EXCLUDE_DEPTH
+    applied: List[int] = []
+    with _OVERLAY_CAPTURE_LOCK:
+        _OVERLAY_EXCLUDE_DEPTH += 1
+        if _OVERLAY_EXCLUDE_DEPTH == 1 and _OVERLAY_CAPTURE_HWNDS:
+            stale: List[int] = []
+            for h in list(_OVERLAY_CAPTURE_HWNDS):
+                if _user32 is not None and os.name == "nt" and not _user32.IsWindow(ctypes.wintypes.HWND(h)):
+                    stale.append(h)
+                    continue
+                if _set_hwnd_display_affinity(h, _WDA_EXCLUDEFROMCAPTURE):
+                    applied.append(h)
+            for h in stale:
+                _OVERLAY_CAPTURE_HWNDS.discard(h)
+            if applied:
+                _dwm_flush()
+    try:
+        yield
+    finally:
+        with _OVERLAY_CAPTURE_LOCK:
+            _OVERLAY_EXCLUDE_DEPTH = max(0, _OVERLAY_EXCLUDE_DEPTH - 1)
+            if _OVERLAY_EXCLUDE_DEPTH == 0 and applied:
+                for h in applied:
+                    if h in _OVERLAY_CAPTURE_HWNDS:
+                        _set_hwnd_display_affinity(h, _WDA_NONE)
+
+
 def capture_screen(*, max_vlm_edge: int = 960, eager_vlm: bool = False) -> ScreenFrame:
-    """Capture the primary desktop screen cleanly in physical pixels (lazy VLM resize)."""
-    img = ImageGrab.grab(all_screens=False).convert("RGB")
+    """Capture the primary desktop screen cleanly in physical pixels (lazy VLM resize).
+
+    Temporarily excludes Live Pilot's own registered overlay windows from capture so the
+    VLM/OCR never sees self-pollution while keeping Live Pilot visible to user screenshots
+    and external screen recorders the rest of the time.
+    """
+    with temporarily_exclude_overlays():
+        img = ImageGrab.grab(all_screens=False).convert("RGB")
     w, h = img.size
     full_buf = io.BytesIO()
     img.save(full_buf, format="JPEG", quality=85)
