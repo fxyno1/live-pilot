@@ -1,8 +1,12 @@
 # Live Pilot demo / 演示说明
 
-The [desktop recording](live-pilot-search.gif) shows one continuous run using Chrome and Windows Notepad. The recorder submitted a single text prompt. Live Pilot chose the search actions, scrolling, window changes and final text. Playback is accelerated and the first and last frames are held for readability. The infobox shows **prominence** rounded to 3,776 m. The article text gives **elevation** as 3,776.24 m. The generated note reports the rounded value.
+The [full recording](live-pilot-search.gif) shows one uninterrupted run of a development build using DeepSeek Flash. Chrome and a blank Notepad document were open at the start. The recorder submitted one text prompt and captured both windows at normal speed, including the waits. The recording runs for 37.1 seconds, including time to read the prompt and the final response.
 
-[实机录屏](live-pilot-search.gif)展示一次连续操作。录制工具只提交一条文字指令，搜索、滚动、窗口切换和笔记内容由 Live Pilot 自主决定。动图加速播放，首尾延长停留。画面信息框里的 Prominence 指地形突起度，数值为 3,776 米。词条正文的海拔是 3,776.24 米，笔记给出的海拔与正文四舍五入后的数字一致。
+[完整录屏](live-pilot-search.gif)记录了开发版使用 DeepSeek Flash 的一次连续操作。录制前已打开 Chrome 和空白记事本。录制工具提交一条文字指令后原速记录两个窗口，包含等待、开头展示指令和末尾展示结果的时间，共 37.1 秒。
+
+**Verification.** The saved note matches the elevation in the first paragraph of the article shown on screen (3,776.24 m) and includes the source URL. Pilot attempted to read a different file path and that request was blocked. The automatic verifier marked the run as unverified. The saved file was checked separately after the run.
+
+**结果核对。** 笔记写入了画面中词条首段的海拔数值（3,776.24 米）和来源链接。Pilot 尝试回读时指定了错误的文件路径，读取被拦截，自动校验最终标记为未验证。录制结束后已另行读取保存的文件并核对内容。
 
 ## Sources / 画面来源
 

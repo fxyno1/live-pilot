@@ -10,11 +10,11 @@
 
 [快速开始](#快速开始) · [反馈一次试用结果](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-**“先用左侧维基搜索 Mount Fuji，查到海拔后，把自我介绍、三项能力、海拔和来源分行写进右侧空白记事本。”**
+**“左侧维基搜 Mount Fuji，查正文海拔。在右侧记事本写自我介绍、三项能力、海拔和来源，核对结果。”**
 
 ![Live Pilot 搜索富士山，滚动查阅维基百科，再切换到记事本写下自我介绍、三项能力、海拔和来源](docs/live-pilot-search.gif)
 
-录制前已打开 Chrome 和空白记事本。收到一条文字指令后，Live Pilot 通过 DeepSeek Flash 自主选择操作并撰写内容。开发版实测用时 26.5 秒，动图约 2 倍速播放，首尾停留方便阅读。[录制说明与署名](docs/demo-credits.md) · [双语自我介绍短版](docs/live-pilot-notepad.gif)
+**原速实录 · 37 秒。** 录制前已打开 Chrome 和空白记事本。Live Pilot 收到一条文字指令后，自主搜索、滚动查阅、切换窗口、写入并保存笔记，从提交到回复用时 29.18 秒。[核对结果与画面来源](docs/demo-credits.md) · [双语自我介绍短版](docs/live-pilot-notepad.gif)
 
 [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 
