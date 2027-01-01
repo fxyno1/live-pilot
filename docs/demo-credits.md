@@ -15,3 +15,12 @@ The [full recording](live-pilot-search.gif) shows one continuous 59.43-second ru
 - [Japan natural location map](https://commons.wikimedia.org/wiki/File:Japan_natural_location_map_with_side_map_of_the_Ryukyu_Islands.jpg) by Alexrk2, [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
 
 The recording shows these works as rendered on Wikipedia, cropped to the demo windows and resized for GIF playback. Third-party content retains its original licenses. The repository's Apache 2.0 license covers the project code.
+
+## Browser searches / 浏览器搜索
+
+Each recording starts with a fresh Chrome profile on the site’s homepage. The recorder submits one text prompt to Live Pilot. The GIF and MP4 show the same run at normal speed, including page loads and retries.
+
+每次录制从独立的 Chrome 窗口和网站首页开始。录制工具向 Live Pilot 提交一条文字指令，之后由它自行操作。动图和视频来自同一次录屏，原速保留页面加载和重试过程。
+
+- [Google Search](https://www.google.com/) → [Mars Moons, NASA Science](https://science.nasa.gov/mars/moons/) · 21 s. The page and imagery appear in the context of the search. NASA does not endorse this project.
+- [Python documentation](https://docs.python.org/3/) → [itertools.count](https://docs.python.org/3/library/itertools.html#itertools.count) · 38 s. Python documentation © Python Software Foundation. [License and acknowledgments](https://docs.python.org/3/license.html).

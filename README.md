@@ -16,6 +16,20 @@
 
 **59 秒真机实录，原速播放。** Live Pilot 在维基百科搜索 Mount Fuji，滚动查找海拔，再切换到记事本，逐字写下自我介绍、三项能力、海拔和来源。[打字特写](docs/live-pilot-typing.gif) · [录制说明与画面来源](docs/demo-credits.md)
 
+## 浏览器搜索实录
+
+### 从 Google 搜到 NASA 官网 · 21 秒
+
+火星的两颗卫星叫什么？Live Pilot 在 Google 输入 `NASA Mars Moons`，点开 NASA 官网，向下滚动找到答案。[高清 MP4](docs/live-pilot-mars.mp4)
+
+![Live Pilot 从 Google 首页搜索，打开 NASA 词条并读出两颗卫星的名字](docs/live-pilot-mars.gif)
+
+### 在 Python 官方文档里查函数 · 38 秒
+
+Live Pilot 搜索 `itertools`，几次点击后打开模块文档，滚动到表格，再点进 `count()` 查看用法和示例。[高清 MP4](docs/live-pilot-python.mp4)
+
+![Live Pilot 在 Python 官网搜索模块并查阅 count 函数示例](docs/live-pilot-python.gif)
+
 [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 
 ## 可以试试

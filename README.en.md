@@ -16,6 +16,20 @@
 
 **59 seconds of real-time desktop footage.** Live Pilot searches Wikipedia for Mount Fuji, scrolls to find its elevation, then switches to Notepad and types its introduction, three skills, the elevation and the source character by character. [Typing close-up](docs/live-pilot-typing.gif) · [Recording notes and credits](docs/demo-credits.md)
 
+## Browser searches in real time
+
+### From Google to NASA · 21 seconds
+
+Live Pilot searches Google for `NASA Mars Moons`, opens the NASA Science result and scrolls to the paragraph naming both moons. [Full-resolution MP4](docs/live-pilot-mars.mp4)
+
+![Live Pilot searches Google and finds Phobos and Deimos on NASA Science](docs/live-pilot-mars.gif)
+
+### Finding a function in the Python docs · 38 seconds
+
+Live Pilot searches for `itertools`, retries a missed link, opens the module reference and follows the table to the example for `count()`. [Full-resolution MP4](docs/live-pilot-python.mp4)
+
+![Live Pilot searches the Python docs and opens the count example](docs/live-pilot-python.gif)
+
 [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 
 ## Try it out
