@@ -12,7 +12,7 @@ _STREAM_WINDOW_S = 0.055
 _STREAM_MAX_STEP_PX = 210.0
 _STREAM_FOLLOW_MIN_S = 0.018
 _STREAM_FOLLOW_MAX_S = 0.036
-_CLICK_ANIM_DURATION_S = 0.155
+_CLICK_ANIM_DURATION_S = 0.18
 _MAX_TILT_RAD = 0.24
 _SETTLE_EPS_PX = 0.25
 _SETTLE_ANGLE_EPS = 0.006
@@ -110,18 +110,18 @@ def render_pilot_cursor_rgba(
     shadow.putalpha(mask.filter(ImageFilter.GaussianBlur(1.3 * unit)))
     if click_ring_prog is not None and 0 <= click_ring_prog < 1:
         t = click_ring_prog
-        radius = (4 + 12 * (1 - (1 - t)**2)) * unit
+        radius = (5 + 14 * (1 - (1 - t)**2)) * unit
         c = pad * ss
         ring = Image.new("RGBA", size)
         draw = ImageDraw.Draw(ring)
-        for extra, color, opacity in ((0.6, (18, 16, 15), 60), (0, (255, 253, 248), 175)):
+        for extra, color, opacity in ((0.9, (18, 16, 15), 170), (0, (255, 253, 248), 240)):
             r = radius + extra * unit
-            draw.ellipse((c-r, c-r, c+r, c+r), outline=(*color, round(opacity*(1-t))),
-                         width=max(1, round((1 + extra) * unit)))
+            draw.ellipse((c-r, c-r, c+r, c+r), outline=(*color, round(opacity*(1-t*t))),
+                         width=max(1, round((1.4 + 2 * extra) * unit)))
         shadow = Image.alpha_composite(shadow, ring)
     body = Image.new("RGBA", size)
     draw = ImageDraw.Draw(body)
-    draw.line([*points, points[0]], fill=(26, 22, 18, 120), width=max(1, round(1.05*unit)), joint="curve")
+    draw.line([*points, points[0]], fill=(26, 22, 18, 148), width=max(1, round(1.3*unit)), joint="curve")
     draw.polygon(points, fill=(255, 253, 248, 255))
     img = Image.alpha_composite(shadow, body)
     if ss > 1:
@@ -134,7 +134,7 @@ def plan_move_duration_s(distance_px: float, *, streaming: bool = False) -> floa
 
     - Streaming waypoints (e.g. `visual_mouse._animate_overlay_to` every ~12-16ms):
       uses a tiny 18-36ms blend window to eliminate stair-stepping without double-lag.
-    - Direct jumps / retargets: Fitts-inspired sqrt scaling bounded in [0.075s, 0.23s]
+    - Direct jumps / retargets: distance scaling bounded in [0.08s, 0.46s]
       so short hops feel crisp and cross-screen glides stay fast and graceful.
     """
     d = max(0.0, float(distance_px))
@@ -142,7 +142,7 @@ def plan_move_duration_s(distance_px: float, *, streaming: bool = False) -> floa
         return 0.0
     if streaming:
         return max(_STREAM_FOLLOW_MIN_S, min(_STREAM_FOLLOW_MAX_S, 0.018 + d * 0.00018))
-    return max(0.075, min(0.228, 0.062 + 0.0068 * math.sqrt(d)))
+    return min(0.46, 0.08 + 0.00022 * d)
 
 
 @dataclass

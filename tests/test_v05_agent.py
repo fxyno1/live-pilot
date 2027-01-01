@@ -485,12 +485,11 @@ class RouteBVisualMouseTests(unittest.TestCase):
             self.assertEqual(len(sent_batches), 0)
             self.assertTrue(points and points[-1][:2] == (400, 500))
 
-            # click_at atomically sends [move(target), down, up, move(anchor)] restoring OS cursor!
+            # click_at executes split-stage [move(target), down, up, move(anchor)] restoring OS cursor!
             rc = drv.click_at(600, 700, token=threading.Event())
             self.assertTrue(rc.ok)
             self.assertTrue(rc.restored)
-            self.assertEqual(len(sent_batches), 1)
-            flags = sent_batches[0]
+            flags = [f for batch in sent_batches for f in batch]
             self.assertEqual(len(flags), 4)
             self.assertEqual(flags[1], MOUSEEVENTF_LEFTDOWN)
             self.assertEqual(flags[2], MOUSEEVENTF_LEFTUP)

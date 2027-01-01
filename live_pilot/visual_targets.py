@@ -335,3 +335,86 @@ def resolve_click(record: Any, args: dict, *, typing=False) -> dict:
         if hi - lo < 10:
             raise ValueError("ambiguous_blank_point")
     return result
+
+
+def resolve_scroll(record: Any, args: dict) -> dict:
+    """Resolve optional `scroll_at` target_ref / (x, y) with explicit coordinate-space conversion.
+
+    - Omitting both `x`/`y` and `target_ref` leaves coordinates unset so caller scrolls window/screen center.
+    - `target_ref` maps to that OCR item's exact desktop center.
+    - `space="image"` converts thumbnail coordinates into exact desktop pixels.
+    - Unmarked `(x, y)` on a scaled VLM thumbnail inside thumbnail bounds raises `ambiguous_coordinate_space`
+      instead of silently scrolling the wrong corner on HiDPI (e.g. 2560x1600 / 4K) screens!
+    """
+    result = dict(args)
+    ref = result.get("target_ref")
+    has_xy = result.get("x") is not None or result.get("y") is not None
+    if ref is not None:
+        return resolve_click(record, result, typing=False)
+    if not has_xy:
+        result.pop("space", None)
+        result.pop("target_ref", None)
+        return result
+    space = result.pop("space", None)
+    if space not in (None, "desktop", "image"):
+        raise ValueError("invalid_coordinate_space")
+    try:
+        x = _parse_int_coord(args["x"])
+        y = _parse_int_coord(args["y"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ValueError("missing_or_invalid_point") from None
+    result["x"], result["y"] = x, y
+    if space == "image":
+        size = image_size(record)
+        if not size or not (0 <= x < size[0] and 0 <= y < size[1]):
+            raise ValueError("invalid_image_point")
+        result["x"] = record.origin_x + int((x + 0.5) * record.width / size[0])
+        result["y"] = record.origin_y + int((y + 0.5) * record.height / size[1])
+        return result
+    if space == "desktop" or record is None:
+        return result
+    size = image_size(record)
+    rw = int(getattr(record, "width", 0) or 0)
+    rh = int(getattr(record, "height", 0) or 0)
+    if size and rw > 0 and rh > 0 and size != (rw, rh) and (0 <= x < size[0] and 0 <= y < size[1]):
+        # Allow unmarked exact OCR desktop hits; otherwise require explicit space on scaled screens!
+        for e in (getattr(record, "ocr_elements", None) or ()):
+            box = e.get("bbox")
+            if box and len(box) == 4 and box[0] - 5 <= x <= box[2] + 5 and box[1] - 5 <= y <= box[3] + 5:
+                return result
+        raise ValueError("ambiguous_coordinate_space")
+    return result
+
+
+def resolve_drag(record: Any, args: dict) -> dict:
+    """Resolve `drag` start/end coordinates with `space='image'` or `space='desktop'`."""
+    result = dict(args)
+    space = result.pop("space", None)
+    if space not in (None, "desktop", "image"):
+        raise ValueError("invalid_coordinate_space")
+    try:
+        x0 = _parse_int_coord(args["x0"])
+        y0 = _parse_int_coord(args["y0"])
+        x1 = _parse_int_coord(args["x1"])
+        y1 = _parse_int_coord(args["y1"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ValueError("missing_or_invalid_point") from None
+    result["x0"], result["y0"], result["x1"], result["y1"] = x0, y0, x1, y1
+    if space == "image":
+        size = image_size(record)
+        if not size or not (0 <= x0 < size[0] and 0 <= y0 < size[1] and 0 <= x1 < size[0] and 0 <= y1 < size[1]):
+            raise ValueError("invalid_image_point")
+        result["x0"] = record.origin_x + int((x0 + 0.5) * record.width / size[0])
+        result["y0"] = record.origin_y + int((y0 + 0.5) * record.height / size[1])
+        result["x1"] = record.origin_x + int((x1 + 0.5) * record.width / size[0])
+        result["y1"] = record.origin_y + int((y1 + 0.5) * record.height / size[1])
+        return result
+    if space == "desktop" or record is None:
+        return result
+    size = image_size(record)
+    rw = int(getattr(record, "width", 0) or 0)
+    rh = int(getattr(record, "height", 0) or 0)
+    if size and rw > 0 and rh > 0 and size != (rw, rh):
+        if 0 <= x0 < size[0] and 0 <= y0 < size[1] and 0 <= x1 < size[0] and 0 <= y1 < size[1]:
+            raise ValueError("ambiguous_coordinate_space")
+    return result

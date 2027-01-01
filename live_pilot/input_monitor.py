@@ -20,10 +20,11 @@ import atexit
 import ctypes
 import ctypes.wintypes
 import os
+import secrets
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 _kernel32 = ctypes.windll.kernel32 if hasattr(ctypes, "windll") else None
@@ -134,6 +135,25 @@ def physical_to_virtual_abs(
     ax = max(0, min(65535, ax))
     ay = max(0, min(65535, ay))
     return ax, ay
+
+
+def get_os_last_input_idle_ms() -> Optional[float]:
+    """Read OS-wide idle duration via Win32 `GetLastInputInfo` (milliseconds), or None if unavailable."""
+    if _user32 is None or _kernel32 is None:
+        return None
+    try:
+        class _LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.wintypes.UINT), ("dwTime", ctypes.wintypes.DWORD)]
+
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(lii)
+        if not _user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        now_tick = int(_kernel32.GetTickCount()) & 0xFFFFFFFF
+        last_tick = int(lii.dwTime) & 0xFFFFFFFF
+        return float((now_tick - last_tick) & 0xFFFFFFFF)
+    except Exception:
+        return None
 
 
 def get_physical_cursor_pos() -> Optional[Tuple[int, int]]:
@@ -295,6 +315,58 @@ class PhysicalInputMonitor:
         self._non_motion_count = 0
         self._last_non_motion_ms = 0.0
         self._total_pilot_events = 0
+        # Skydive-style per-injection random dwExtraInfo registry (tag -> expiry monotonic s)
+        self._pilot_tags: Dict[int, float] = {}
+        self._probe_waiters: Dict[int, Tuple[threading.Event, List[int]]] = {}
+
+    def mint_pilot_tag(self, *, kind: str = "action", ttl_s: float = 15.0) -> int:
+        """Allocate a fresh non-zero random 32-bit `dwExtraInfo` tag (Skydive 0xD2/0xC0 scheme)."""
+        prefix = 0xC0000000 if kind == "probe" else 0xD2000000
+        now_m = time.monotonic()
+        expiry = now_m + max(1.0, float(ttl_s))
+        with self._lock:
+            if len(self._pilot_tags) >= 192:
+                expired = [k for k, exp in self._pilot_tags.items() if exp < now_m]
+                for k in expired:
+                    self._pilot_tags.pop(k, None)
+                while len(self._pilot_tags) >= 256:
+                    self._pilot_tags.pop(next(iter(self._pilot_tags)))
+            tag = (prefix | (secrets.randbits(24) or 1)) & 0xFFFFFFFF
+            while tag == PILOT_INPUT_EXTRA_INFO or tag in self._pilot_tags:
+                tag = (prefix | (secrets.randbits(24) or 1)) & 0xFFFFFFFF
+            self._pilot_tags[tag] = expiry
+            return tag
+
+    def is_pilot_extra_info(self, extra_info: int) -> bool:
+        """Return True iff `extra_info` matches Pilot's static marker or an active minted random tag."""
+        val = int(extra_info) & 0xFFFFFFFF
+        if val == PILOT_INPUT_EXTRA_INFO:
+            return True
+        if not val:
+            return False
+        now_m = time.monotonic()
+        with self._lock:
+            exp = self._pilot_tags.get(val)
+            if exp is None:
+                return False
+            if exp < now_m:
+                self._pilot_tags.pop(val, None)
+                return False
+            return True
+
+    def register_probe_waiter(self, tag: int) -> Tuple[threading.Event, List[int]]:
+        """Register a hook echo waiter for a minted probe tag (no SendInput in input_monitor)."""
+        val = int(tag) & 0xFFFFFFFF
+        ev = threading.Event()
+        echoed: List[int] = []
+        with self._lock:
+            self._probe_waiters[val] = (ev, echoed)
+        return ev, echoed
+
+    def unregister_probe_waiter(self, tag: int) -> None:
+        val = int(tag) & 0xFFFFFFFF
+        with self._lock:
+            self._probe_waiters.pop(val, None)
 
     @property
     def is_healthy(self) -> bool:
@@ -355,10 +427,17 @@ class PhysicalInputMonitor:
         Returns True if treated as user activity.
         """
         now = _now_ms() if ts_ms is None else ts_ms
-        # Only events explicitly injected by THIS process with our exact marker are Pilot's own!
-        if injected and (int(extra_info) & 0xFFFFFFFF) == PILOT_INPUT_EXTRA_INFO:
+        # Only events explicitly injected by THIS process with our static marker or an active minted random tag are Pilot's own!
+        val_extra = int(extra_info) & 0xFFFFFFFF
+        if injected and self.is_pilot_extra_info(val_extra):
+            waiter = None
             with self._lock:
                 self._total_pilot_events += 1
+                waiter = self._probe_waiters.get(val_extra)
+            if waiter is not None:
+                ev, echoed = waiter
+                echoed.append(val_extra)
+                ev.set()
             return False
 
         notify = False

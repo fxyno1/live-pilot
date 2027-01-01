@@ -6,7 +6,7 @@ Design guarantees:
   ZERO cursor hiding, ZERO global desktop mouse injection.
 - Two target-directed pathways:
   1. `DirectWindowMessageDriver`: zero-config Win32 `PostMessageW` directed at the
-     verified deepest child HWND (same PID & root ancestor) under the target client point.
+     verified deepest child HWND (verified process and root ancestor) under the target client point.
      Works without touching the user's system cursor or stealing focus for Win32/custom
      controls that accept queued client messages. Never treats "posted" as "succeeded".
   2. `IsolatedBrowserCdpBackend`: loopback-only CDP `Input.dispatchMouseEvent` adapter
@@ -95,6 +95,53 @@ def _root_ancestor(hwnd: int) -> int:
     return int(_user32.GetAncestor(ctypes.wintypes.HWND(int(hwnd)), GA_ROOT) or hwnd)
 
 
+def _packaged_process(pid: int) -> bool:
+    """Verify a Windows package identity without trusting the window caption."""
+    w = ctypes.wintypes
+    api = ctypes.WinDLL("kernel32")
+    api.OpenProcess.restype = w.HANDLE
+    handle = w.HANDLE(api.OpenProcess(0x1000, False, pid))
+    if not handle:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        size = w.DWORD(len(buf))
+        return api.GetPackageFamilyName(handle, ctypes.byref(size), buf) == 0 and bool(buf.value)
+    finally:
+        api.CloseHandle(handle)
+
+
+def _verified_frame_content(root: int, pid: int, child: int, child_pid: int) -> bool:
+    """Only accept a direct packaged CoreWindow hosted by Windows' actual frame host."""
+    if not child_pid or _window_class_name(root) != "ApplicationFrameWindow":
+        return False
+    if _window_class_name(child) != "Windows.UI.Core.CoreWindow":
+        return False
+    try:
+        import os
+        from pathlib import Path
+        from .app_handoff import get_process_image_info
+        from .app_index import get_process_integrity_level
+
+        w = ctypes.wintypes
+        parent = ctypes.WinDLL("user32").GetParent
+        parent.restype = w.HWND
+        if parent(w.HWND(child)) != root or not _user32.IsChild(w.HWND(root), w.HWND(child)):
+            return False
+        system = ctypes.create_unicode_buffer(512)
+        if not 0 < _kernel32.GetSystemDirectoryW(system, len(system)) < len(system):
+            return False
+        if Path(get_process_image_info(pid)[1]) != Path(system.value) / "ApplicationFrameHost.exe":
+            return False
+        level = get_process_integrity_level(child_pid)
+        ours = get_process_integrity_level(os.getpid())
+        return (level is not None and ours is not None and level <= ours
+                and _packaged_process(child_pid) and _root_ancestor(child) == root
+                and _window_pid(root) == pid and _window_pid(child) == child_pid)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _screen_to_client(hwnd: int, sx: int, sy: int) -> Optional[Tuple[int, int]]:
     if _user32 is None or not hwnd:
         return None
@@ -153,7 +200,7 @@ class DeliveryReceipt:
 class DirectWindowMessageDriver:
     """
     Zero-config direct Win32 queued window message dispatcher.
-    Resolves the deepest verified same-PID child HWND beneath `screen_xy` and posts
+    Resolves a same-process child or verified Windows-hosted content beneath `screen_xy` and posts
     `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` / `WM_MOUSEWHEEL` directly to it.
     NEVER moves or clicks the system mouse cursor, NEVER activates/focuses the window.
     """
@@ -168,6 +215,8 @@ class DirectWindowMessageDriver:
         sx, sy = int(screen_xy[0]), int(screen_xy[1])
         if _user32 is None or not root or not _user32.IsWindow(ctypes.wintypes.HWND(root)):
             return ResolvedChildTarget(False, root, 0, 0, "", (0, 0), (sx, sy), "window_invalid")
+        if _user32.IsIconic(ctypes.wintypes.HWND(root)):
+            return ResolvedChildTarget(False, root, 0, 0, "", (0, 0), (sx, sy), "window_minimized")
         if _window_pid(root) != int(target_pid):
             return ResolvedChildTarget(False, root, 0, _window_pid(root), "", (0, 0), (sx, sy), "root_pid_mismatch")
 
@@ -179,6 +228,7 @@ class DirectWindowMessageDriver:
         _user32.ChildWindowFromPointEx.restype = ctypes.wintypes.HWND
 
         cur = root
+        content_pid = int(target_pid)
         visited = {root}
         for _ in range(16):
             lpt = _screen_to_client(cur, sx, sy)
@@ -192,7 +242,11 @@ class DirectWindowMessageDriver:
             nxt = int(hit or 0)
             if not nxt or nxt == cur or nxt in visited:
                 break
-            if _window_pid(nxt) != int(target_pid) or _root_ancestor(nxt) != root:
+            next_pid = _window_pid(nxt)
+            if (cur == root and next_pid != content_pid and
+                    _verified_frame_content(root, content_pid, nxt, next_pid)):
+                content_pid = next_pid
+            if not next_pid or next_pid != content_pid or _root_ancestor(nxt) != root:
                 return ResolvedChildTarget(
                     False, root, nxt, _window_pid(nxt), _window_class_name(nxt), lpt, (sx, sy), "child_identity_mismatch"
                 )
@@ -202,11 +256,14 @@ class DirectWindowMessageDriver:
         final_local = _screen_to_client(cur, sx, sy)
         if final_local is None:
             return ResolvedChildTarget(False, root, cur, _window_pid(cur), _window_class_name(cur), (0, 0), (sx, sy), "screen_to_client_failed")
+        if (_window_pid(cur) != content_pid or _window_pid(root) != int(target_pid)
+                or _root_ancestor(cur) != root):
+            return ResolvedChildTarget(False, root, cur, 0, "", final_local, (sx, sy), "target_changed")
         return ResolvedChildTarget(
             True,
             root,
             cur,
-            _window_pid(cur),
+            content_pid,
             _window_class_name(cur),
             final_local,
             (sx, sy),

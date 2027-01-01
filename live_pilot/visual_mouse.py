@@ -95,12 +95,20 @@ def _normalize_virtual_desktop(x: int, y: int) -> Tuple[int, int]:
     vh = max(1, int(_user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
     clamped_x = max(vx, min(vx + vw - 1, int(x)))
     clamped_y = max(vy, min(vy + vh - 1, int(y)))
-    nx = max(0, min(65535, ((clamped_x - vx) * 65536 + vw - 1) // vw))
-    ny = max(0, min(65535, ((clamped_y - vy) * 65536 + vh - 1) // vh))
+    nx = max(0, min(65535, int(round((clamped_x - vx) * 65535.0 / max(1, vw - 1)))))
+    ny = max(0, min(65535, int(round((clamped_y - vy) * 65535.0 / max(1, vh - 1)))))
     return (nx, ny)
 
 
-def _make_mouse_input(dx: int, dy: int, flags: int, mouse_data: int = 0) -> _MOUSE_INPUT_STRUCT:
+def _make_mouse_input(
+    dx: int,
+    dy: int,
+    flags: int,
+    mouse_data: int = 0,
+    *,
+    extra_info: Optional[int] = None,
+) -> _MOUSE_INPUT_STRUCT:
+    tag = PILOT_INPUT_EXTRA_INFO if extra_info is None else (int(extra_info) & 0xFFFFFFFF)
     return _MOUSE_INPUT_STRUCT(
         type=INPUT_MOUSE,
         u=_INPUT_UNION(
@@ -110,7 +118,7 @@ def _make_mouse_input(dx: int, dy: int, flags: int, mouse_data: int = 0) -> _MOU
                 mouseData=int(mouse_data) & 0xFFFFFFFF,
                 dwFlags=int(flags),
                 time=0,
-                dwExtraInfo=PILOT_INPUT_EXTRA_INFO,
+                dwExtraInfo=tag,
             )
         ),
     )
@@ -245,15 +253,20 @@ class VisualMouseResult:
 
 
 class SkydiveVisualMouseDriver:
-    """Thread-safe Skydive-style dual-cursor driver.
+    """Thread-safe OpenAI-Skydive-aligned universal mouse & pointer driver.
 
-    - Visually moves ONLY the overlay AI pointer (`on_point`) along a smooth ease-out arc,
-      leaving the user's real OS white cursor untouched during hovering/moving.
-    - On actual clicks/scrolls, briefly borrows the OS cursor via `PILOT_INPUT_EXTRA_INFO`-tagged
-      `SendInput(0xE001)` and restores it back to the user's saved `anchor` within milliseconds
-      (matching Skydive's observed anchor-restore behavior).
-    - Immediately yields to the user if physical input is detected via `WH_MOUSE_LL`.
+    - Visually glides the white triangle overlay pointer (`on_point`) along a smooth ease-out curve.
+    - Executes real Win32 `SendInput` (`INPUT_MOUSE`, `0xE001` virtual-desktop absolute + split-stage
+      hover/press/release timing) stamped with a per-action random `dwExtraInfo` tag so UWP/WinUI
+      (`CoreWindow` / Windows Settings), Start Menu, Taskbar, Chromium, Electron, and Win32 all respond
+      universally without app-specific workarounds.
+    - Paired with `PhysicalInputMonitor`'s `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks for millisecond
+      human-priority yield & automatic held-button release on takeover or emergency stop.
+    - Enforces cross-window target binding and physically dodges Pilot's own floating bar before
+      dispatching `SendInput`.
     """
+
+    independent = False
 
     def __init__(
         self,
@@ -269,6 +282,9 @@ class SkydiveVisualMouseDriver:
         on_self_occlusion: Optional[Callable[[Tuple[int, int]], None]] = None,
         exclude_self_pid: Optional[bool] = None,
         below_windows_fn: Optional[Callable[[int, int, int], List[Tuple[int, int]]]] = None,
+        hover_settle_s: float = 0.018,
+        press_hold_s: float = 0.024,
+        restore_delay_s: float = 0.028,
     ) -> None:
         self.gate = gate
         self.input_monitor = input_monitor
@@ -281,9 +297,145 @@ class SkydiveVisualMouseDriver:
         self.on_self_occlusion = on_self_occlusion
         self.exclude_self_pid = (get_exclude_hwnds is not None) if exclude_self_pid is None else bool(exclude_self_pid)
         self._below_windows_fn = below_windows_fn
+        self.hover_settle_s = max(0.0, float(hover_settle_s))
+        self.press_hold_s = max(0.0, float(press_hold_s))
+        self.restore_delay_s = max(0.0, float(restore_delay_s))
         self._lock = threading.Lock()
         self._last_overlay_xy: Optional[Tuple[int, int]] = None
+        self._held_buttons: set[str] = set()
         self.action_log: List[Dict[str, Any]] = []
+
+    def _mint_tag(self) -> int:
+        mon = self.input_monitor
+        fn = getattr(mon, "mint_pilot_tag", None) if mon is not None else None
+        if callable(fn):
+            try:
+                return int(fn(kind="action"))
+            except Exception:
+                pass
+        return PILOT_INPUT_EXTRA_INFO
+
+    def release_held(self) -> bool:
+        """Immediately release any mouse button currently held by Pilot (emergency stop / yield cleanup)."""
+        with self._lock:
+            buttons = list(self._held_buttons)
+            self._held_buttons.clear()
+        if not buttons:
+            return True
+        tag = self._mint_tag()
+        evts: List[_MOUSE_INPUT_STRUCT] = []
+        for btn in buttons:
+            up_f = MOUSEEVENTF_RIGHTUP if btn == "right" else MOUSEEVENTF_LEFTUP
+            evts.append(_make_mouse_input(0, 0, up_f, extra_info=tag))
+        try:
+            sent, _ = self._send(evts)
+            return sent == len(evts)
+        except Exception:
+            return False
+
+    def probe_loopback(self, *, timeout_s: float = 0.35) -> Dict[str, Any]:
+        """Skydive-style 0-pixel SendInput -> WH_MOUSE_LL tag round-trip probe."""
+        mon = self.input_monitor
+        if mon is None or not getattr(mon, "is_healthy", False):
+            return {"receipt_ok": False, "error": "monitor_not_running", "moved_cursor": False}
+        tag = mon.mint_pilot_tag(kind="probe", ttl_s=max(5.0, float(timeout_s) + 2.0))
+        ev, echoed = mon.register_probe_waiter(tag)
+        before_pos = get_cursor_pos()
+        abs_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE
+        nx, ny = _normalize_virtual_desktop(before_pos[0], before_pos[1])
+        t0 = time.perf_counter()
+        try:
+            sent, err = self._send([_make_mouse_input(nx, ny, abs_flags, extra_info=tag)])
+            if sent != 1:
+                return {"receipt_ok": False, "error": f"sendinput_failed:{err}", "moved_cursor": False}
+            got = ev.wait(timeout=max(0.05, float(timeout_s)))
+            after_pos = get_cursor_pos()
+            return {
+                "receipt_ok": bool(got and echoed and echoed[0] == tag),
+                "echoed_extra_info": echoed[0] if echoed else 0,
+                "expected_extra_info": tag,
+                "timed_out": not got,
+                "moved_cursor": bool(after_pos != before_pos),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        finally:
+            mon.unregister_probe_waiter(tag)
+
+    def _is_pilot_hwnd_pid(self, hwnd: int, pid: int) -> bool:
+        h = int(hwnd or 0)
+        p = int(pid or 0)
+        if self.exclude_self_pid and p > 0 and p == os.getpid():
+            return True
+        if h > 0 and callable(self.get_exclude_hwnds):
+            try:
+                excl = {int(x) for x in (self.get_exclude_hwnds() or ()) if int(x or 0) > 0}
+                if h in excl:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _resolve_and_prepare_target(
+        self,
+        tx: int,
+        ty: int,
+        *,
+        token: Any,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
+        dodge_self_bar: bool = True,
+    ) -> Tuple[int, int, str]:
+        """Verify target window identity & ensure Pilot's own floating bar is NOT physically under `(tx, ty)`."""
+        root, pid, resolve_err = self._resolve_target_at(
+            tx, ty, expected_hwnd=expected_hwnd, expected_pid=expected_pid
+        )
+        # Allow standalone callers/tests that explicitly have no target binding and mock `_target_root_at -> (0, 0)`.
+        standalone_unbound = (
+            resolve_err == "target_unavailable"
+            and self.get_exclude_hwnds is None
+            and self.get_expected_target is None
+            and not self.exclude_self_pid
+            and expected_hwnd is None
+            and expected_pid is None
+        )
+        if standalone_unbound:
+            return (0, 0, "")
+        if resolve_err:
+            if resolve_err.startswith("self_occluded") and callable(self.on_self_occlusion):
+                try:
+                    self.on_self_occlusion((tx, ty))
+                except Exception:
+                    pass
+            return (root, pid, resolve_err)
+
+        # For real SendInput, Pilot's own non-click-through bar MUST physically dodge before clicking!
+        if dodge_self_bar:
+            top_h, top_p = _target_root_at(tx, ty)
+            if self._is_pilot_hwnd_pid(top_h, top_p):
+                if callable(self.on_self_occlusion):
+                    try:
+                        self.on_self_occlusion((tx, ty))
+                    except Exception:
+                        pass
+                deadline = time.monotonic() + 0.18
+                while time.monotonic() < deadline:
+                    check(token)
+                    token.wait(0.025)
+                    top_h, top_p = _target_root_at(tx, ty)
+                    if not self._is_pilot_hwnd_pid(top_h, top_p):
+                        break
+                if self._is_pilot_hwnd_pid(top_h, top_p):
+                    return (root, pid, "self_occluded")
+                # Re-verify after bar moved away so a hidden popup isn't clicked by mistake
+                root, pid, resolve_err = self._resolve_target_at(
+                    tx, ty, expected_hwnd=expected_hwnd, expected_pid=expected_pid
+                )
+                if resolve_err:
+                    return (root, pid, resolve_err)
+
+        if root and is_window_elevated(root, pid):
+            return (root, pid, "elevated_blocked")
+        return (root, pid, "")
 
     def _resolve_target_at(
         self,
@@ -333,6 +485,9 @@ class SkydiveVisualMouseDriver:
         return (sent, err)
 
     def _record(self, op: str, res: VisualMouseResult, flags: int = 0) -> VisualMouseResult:
+        tag_hex = hex(PILOT_INPUT_EXTRA_INFO)
+        if res.extra and "extra_info" in res.extra:
+            tag_hex = str(res.extra["extra_info"])
         entry = {
             "ts_ms": round(time.perf_counter() * 1000.0, 1),
             "op": op,
@@ -343,7 +498,7 @@ class SkydiveVisualMouseDriver:
             "flags": hex(flags),
             "yielded": res.yielded,
             "restored": res.restored,
-            "extra_info": hex(PILOT_INPUT_EXTRA_INFO),
+            "extra_info": tag_hex,
             "error": res.error[:100],
         }
         if res.extra and "delivery" in res.extra:
@@ -370,10 +525,21 @@ class SkydiveVisualMouseDriver:
         except Exception:
             return 0
 
+    def _monitor_unhealthy(self) -> bool:
+        if self.input_monitor is None:
+            return False
+        try:
+            snap = self.input_monitor.snapshot()
+            return not bool(getattr(snap, "healthy", True))
+        except Exception:
+            return True
+
     def _wait_initial_idle(self, token: Any) -> bool:
         """Briefly wait out post-Enter debounce when user just submitted a command via bar/mic."""
         if self.input_monitor is None:
             return True
+        if self._monitor_unhealthy():
+            return False
         deadline = time.monotonic() + self.idle_wait_s
         while time.monotonic() < deadline:
             check(token)
@@ -381,7 +547,7 @@ class SkydiveVisualMouseDriver:
                 return False
             if self.input_monitor.is_user_idle():
                 return True
-            token.wait(0.05)
+            token.wait(0.04)
         return self.input_monitor.is_user_idle()
 
     def _check_yield(self, token: Any, baseline_user_events: int) -> Optional[str]:
@@ -425,21 +591,19 @@ class SkydiveVisualMouseDriver:
 
         # Real-time duration scales gently with distance; overlay motion blends smoothly without double-lag.
         cadence_s = max(0.006, min(0.025, float(step_delay_s)))
-        natural_dur = max(0.065, min(0.185, 0.050 + 0.0052 * math.sqrt(dist)))
-        max_dur = max(0.05, cadence_s * max(steps, 12))
-        total_dur = min(natural_dur, max_dur)
+        from .pilot_cursor_engine import plan_move_duration_s
+        total_dur = plan_move_duration_s(dist)
         t0 = time.monotonic()
         max_iters = max(2, int(math.ceil(total_dur / cadence_s)) + 2)
 
-        for i in range(1, max_iters + 1):
+        for i in range(max_iters + 1):
             why = self._check_yield(token, baseline_user_events)
             if why:
                 return False, why
             elapsed = time.monotonic() - t0
             # Advance by real elapsed time (with minimum step progress if clock granularity is coarse)
             u = min(1.0, max(i / max_iters, elapsed / total_dur))
-            om = 1.0 - u
-            e = 0.55 * (1.0 - om * om * om) + 0.45 * (3.0 * u * u - 2.0 * u * u * u)
+            e = u * u * (3.0 - 2.0 * u)
             at_end = u >= 0.999 or i == max_iters
             cx = tx if at_end else int(round(sx + dx * e))
             cy = ty if at_end else int(round(sy + dy * e))
@@ -515,78 +679,208 @@ class SkydiveVisualMouseDriver:
         token: Any,
         label: str = "",
         restore_cursor: Optional[bool] = None,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
     ) -> VisualMouseResult:
         check(token)
         tx, ty = int(x), int(y)
-        root, pid = _target_root_at(tx, ty)
-        if root and is_window_elevated(root, pid):
+        root, pid, prep_err = self._resolve_and_prepare_target(
+            tx, ty, token=token, expected_hwnd=expected_hwnd, expected_pid=expected_pid
+        )
+        if prep_err:
+            err_msg = (
+                "目标窗口以管理员权限运行，Windows UIPI 拦截了输入"
+                if prep_err == "elevated_blocked"
+                else prep_err
+            )
             return self._record(
                 "click",
-                VisualMouseResult(False, "elevated_blocked", (tx, ty), target_hwnd=root, target_pid=pid, error="目标窗口以管理员权限运行，Windows UIPI 拦截了输入"),
+                VisualMouseResult(
+                    False, prep_err, (tx, ty), target_hwnd=root, target_pid=pid,
+                    error=err_msg,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
+        if self._monitor_unhealthy():
+            return self._record(
+                "click",
+                VisualMouseResult(
+                    False, "input_monitor_unhealthy", (tx, ty), target_hwnd=root, target_pid=pid,
+                    error="低级输入钩子未就绪，已拒绝注入系统鼠标",
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
             )
         if not self._wait_initial_idle(token):
-            return self._record("click", VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=True, error="用户正在操作鼠标或键盘，已让位"))
+            return self._record(
+                "click",
+                VisualMouseResult(
+                    False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid,
+                    yielded=True, error="用户正在操作鼠标或键盘，已让位",
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
 
         base = self._physical_count()
-        # Step 1: Glide ONLY the AI overlay pointer to the target (user white cursor stays put!)
+        t_anim0 = time.perf_counter()
+        # Step 1: Glide ONLY the white Pilot overlay pointer to target (user OS cursor stays untouched!)
         ok_m, why_m = self._animate_overlay_to(tx, ty, token=token, baseline_user_events=base, label=label, state="click")
+        anim_ms = round((time.perf_counter() - t_anim0) * 1000.0, 1)
         if not ok_m:
-            return self._record("click", VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=("user" in why_m), error=why_m))
+            return self._record(
+                "click",
+                VisualMouseResult(
+                    False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid,
+                    yielded=("user" in why_m or why_m == "frozen"), error=why_m,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False, "anim_ms": anim_ms},
+                ),
+            )
 
-        # Step 2: Save user's white cursor anchor, momentarily borrow OS cursor to click, and restore immediately!
+        # Re-verify target identity and physical user takeover right before injecting SendInput!
+        why_pre = self._check_yield(token, base)
+        if why_pre:
+            return self._record(
+                "click",
+                VisualMouseResult(
+                    False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid,
+                    yielded=True, error=why_pre,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False, "anim_ms": anim_ms},
+                ),
+            )
+        if root or pid or expected_hwnd or expected_pid or self.get_exclude_hwnds is not None:
+            re_root, re_pid, re_err = self._resolve_and_prepare_target(
+                tx, ty,
+                token=token,
+                expected_hwnd=root or expected_hwnd,
+                expected_pid=pid or expected_pid,
+                dodge_self_bar=True,
+            )
+            if re_err or (root and re_root != root):
+                st_err = re_err or "target_changed"
+                return self._record(
+                    "click",
+                    VisualMouseResult(
+                        False, st_err, (tx, ty), target_hwnd=re_root, target_pid=re_pid,
+                        error=st_err,
+                        extra={"delivery": "visual_sendinput", "system_mouse_injected": False, "anim_ms": anim_ms},
+                    ),
+                )
+
+        # Step 2: Skydive-aligned split-stage SendInput with fresh per-action random dwExtraInfo tag!
+        # Splitting MOVE -> brief hover settle -> DOWN -> brief press dwell -> UP -> brief commit settle -> anchor restore
+        # ensures UWP/WinUI CoreWindow (Windows Settings), Chromium, Electron, and DirectX NEVER drop 0ms clicks.
         anchor = get_cursor_pos()
+        tag = self._mint_tag()
         abs_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE
         nx, ny = _normalize_virtual_desktop(tx, ty)
         ax, ay = _normalize_virtual_desktop(anchor[0], anchor[1])
-        down_f, up_f = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) if button == "right" else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        btn_key = "right" if button == "right" else "left"
+        down_f, up_f = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) if btn_key == "right" else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
         want_restore = self.restore_anchor if restore_cursor is None else bool(restore_cursor)
 
-        why = self._check_yield(token, base)
-        if why:
-            return self._record("click", VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=True, error=why), down_f | up_f)
-
+        t_send0 = time.perf_counter()
         sent_total = 0
         restored = False
-        if not double:
-            batch = [
-                _make_mouse_input(nx, ny, abs_flags),
-                _make_mouse_input(0, 0, down_f),
-                _make_mouse_input(0, 0, up_f),
-            ]
-            if want_restore:
-                batch.append(_make_mouse_input(ax, ay, abs_flags))
-            s, err = self._send(batch)
-            sent_total = s
-            if s < 3:
-                return self._record("click", VisualMouseResult(False, "send_failed", (tx, ty), target_hwnd=root, target_pid=pid, error=f"sendinput_click_failed:{err}"), down_f | up_f)
-            restored = want_restore and (s == len(batch))
-        else:
-            # Double-click: keep position at target across the 50ms inter-click gap, then restore anchor!
-            s1, err1 = self._send([
-                _make_mouse_input(nx, ny, abs_flags),
-                _make_mouse_input(0, 0, down_f),
-                _make_mouse_input(0, 0, up_f),
-            ])
-            sent_total += s1
-            if s1 != 3:
-                if want_restore:
-                    self._send([_make_mouse_input(ax, ay, abs_flags)])
-                return self._record("click", VisualMouseResult(False, "send_failed", (tx, ty), target_hwnd=root, target_pid=pid, error=f"sendinput_click_failed:{err1}"), down_f | up_f)
-            token.wait(0.05)
-            batch2 = [_make_mouse_input(0, 0, down_f), _make_mouse_input(0, 0, up_f)]
-            if want_restore and self._check_yield(token, base) is None:
-                batch2.append(_make_mouse_input(ax, ay, abs_flags))
-            s2, err2 = self._send(batch2)
-            sent_total += s2
-            if s2 < 2:
-                return self._record("click", VisualMouseResult(False, "send_failed", (tx, ty), target_hwnd=root, target_pid=pid, error=f"sendinput_click_failed:{err2}"), down_f | up_f)
-            restored = want_restore and (s2 == len(batch2))
+        held = False
+        yielded = False
 
-        return self._record(
-            "double_click" if double else f"{button}_click",
-            VisualMouseResult(True, "clicked", (tx, ty), target_hwnd=root, target_pid=pid, restored=restored, extra={"button": button, "double": double, "sent": sent_total, "anchor": list(anchor)}),
-            down_f | up_f,
-        )
+        def _extra(sent_n: int, *, partial: bool = False) -> Dict[str, Any]:
+            return {
+                "delivery": "visual_sendinput",
+                "system_mouse_injected": sent_n > 0,
+                "extra_info": hex(tag),
+                "button": btn_key,
+                "double": double,
+                "sent": sent_n,
+                "anchor": list(anchor),
+                "partial": partial,
+                "anim_ms": anim_ms,
+                "send_ms": round((time.perf_counter() - t_send0) * 1000.0, 1),
+            }
+
+        try:
+            # 2a. Move physical cursor to exact target & allow hover/WM_POINTERENTER to settle
+            s_mv, err_mv = self._send([_make_mouse_input(nx, ny, abs_flags, extra_info=tag)])
+            sent_total += s_mv
+            if s_mv != 1:
+                return self._record(
+                    "click",
+                    VisualMouseResult(False, "send_failed", (tx, ty), target_hwnd=root, target_pid=pid, error=f"sendinput_move_failed:{err_mv}", extra=_extra(sent_total)),
+                    abs_flags,
+                )
+            if self.hover_settle_s > 0:
+                token.wait(self.hover_settle_s)
+            why_mv = self._check_yield(token, base)
+            if why_mv:
+                yielded = True
+                return self._record(
+                    "click",
+                    VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=True, error=why_mv, extra=_extra(sent_total)),
+                    abs_flags,
+                )
+
+            # 2b. Click 1 (and optional Click 2 for double-click) with guaranteed UP release in finally
+            clicks = 2 if double else 1
+            for c_idx in range(clicks):
+                if c_idx > 0:
+                    token.wait(0.045)
+                    why_c2 = self._check_yield(token, base)
+                    if why_c2:
+                        yielded = True
+                        return self._record(
+                            "double_click",
+                            VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=True, partial=True, error=why_c2, extra=_extra(sent_total, partial=True)),
+                            down_f | up_f,
+                        )
+                s_dn, err_dn = self._send([_make_mouse_input(0, 0, down_f, extra_info=tag)])
+                sent_total += s_dn
+                if s_dn != 1:
+                    return self._record(
+                        "double_click" if double else f"{btn_key}_click",
+                        VisualMouseResult(False, "send_failed", (tx, ty), target_hwnd=root, target_pid=pid, partial=(c_idx > 0), error=f"sendinput_click_failed:{err_dn}", extra=_extra(sent_total, partial=(c_idx > 0))),
+                        down_f,
+                    )
+                held = True
+                with self._lock:
+                    self._held_buttons.add(btn_key)
+                if self.press_hold_s > 0:
+                    token.wait(self.press_hold_s)
+                s_up, err_up = self._send([_make_mouse_input(0, 0, up_f, extra_info=tag)])
+                sent_total += s_up
+                held = False
+                with self._lock:
+                    self._held_buttons.discard(btn_key)
+                if s_up != 1:
+                    return self._record(
+                        "double_click" if double else f"{btn_key}_click",
+                        VisualMouseResult(False, "send_failed", (tx, ty), target_hwnd=root, target_pid=pid, partial=True, error=f"sendinput_up_failed:{err_up}", extra=_extra(sent_total, partial=True)),
+                        up_f,
+                    )
+
+            # 2c. Optional anchor restore AFTER target UI thread finishes handling UP (never fight user if yielded!)
+            if want_restore:
+                if self.restore_delay_s > 0:
+                    token.wait(self.restore_delay_s)
+                if self._check_yield(token, base) is None:
+                    s_rs, _ = self._send([_make_mouse_input(ax, ay, abs_flags, extra_info=tag)])
+                    sent_total += s_rs
+                    restored = (s_rs == 1)
+
+            return self._record(
+                "double_click" if double else f"{btn_key}_click",
+                VisualMouseResult(
+                    True, "clicked", (tx, ty), target_hwnd=root, target_pid=pid,
+                    restored=restored, extra=_extra(sent_total),
+                ),
+                down_f | up_f,
+            )
+        finally:
+            if held:
+                with self._lock:
+                    self._held_buttons.discard(btn_key)
+                try:
+                    self._send([_make_mouse_input(0, 0, up_f, extra_info=tag)])
+                except Exception:
+                    pass
 
     def drag(
         self,
@@ -597,40 +891,113 @@ class SkydiveVisualMouseDriver:
         *,
         token: Any,
         steps: int = 12,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
     ) -> VisualMouseResult:
         check(token)
-        root, pid = _target_root_at(x0, y0)
-        if root and is_window_elevated(root, pid):
-            return self._record("drag", VisualMouseResult(False, "elevated_blocked", (x1, y1), target_hwnd=root, target_pid=pid, error="目标窗口以管理员权限运行，Windows UIPI 拦截了拖拽"))
+        sx0, sy0, sx1, sy1 = int(x0), int(y0), int(x1), int(y1)
+        root, pid, prep_err = self._resolve_and_prepare_target(
+            sx0, sy0, token=token, expected_hwnd=expected_hwnd, expected_pid=expected_pid
+        )
+        if prep_err:
+            err_msg = (
+                "目标窗口以管理员权限运行，Windows UIPI 拦截了拖拽"
+                if prep_err == "elevated_blocked"
+                else prep_err
+            )
+            return self._record(
+                "drag",
+                VisualMouseResult(
+                    False, prep_err, (sx1, sy1), target_hwnd=root, target_pid=pid,
+                    error=err_msg,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
+        if self._monitor_unhealthy():
+            return self._record(
+                "drag",
+                VisualMouseResult(
+                    False, "input_monitor_unhealthy", (sx0, sy0), target_hwnd=root, target_pid=pid,
+                    error="低级输入钩子未就绪，已拒绝注入拖拽",
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
         if not self._wait_initial_idle(token):
-            return self._record("drag", VisualMouseResult(False, "yielded", (x0, y0), target_hwnd=root, target_pid=pid, yielded=True, error="用户正在操作，已让位"))
+            return self._record(
+                "drag",
+                VisualMouseResult(
+                    False, "yielded", (sx0, sy0), target_hwnd=root, target_pid=pid,
+                    yielded=True, error="用户正在操作，已让位",
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
 
         base = self._physical_count()
-        ok_a, why_a = self._animate_overlay_to(int(x0), int(y0), token=token, baseline_user_events=base, label="拖拽", state="click")
+        ok_a, why_a = self._animate_overlay_to(sx0, sy0, token=token, baseline_user_events=base, label="拖拽", state="click")
         if not ok_a:
-            return self._record("drag", VisualMouseResult(False, "yielded", (x0, y0), yielded=True, error=why_a))
+            return self._record(
+                "drag",
+                VisualMouseResult(
+                    False, "yielded", (sx0, sy0), target_hwnd=root, target_pid=pid,
+                    yielded=True, error=why_a,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
+        if root or pid or expected_hwnd or expected_pid or self.get_exclude_hwnds is not None:
+            re_root, re_pid, re_err = self._resolve_and_prepare_target(
+                sx0, sy0,
+                token=token,
+                expected_hwnd=root or expected_hwnd,
+                expected_pid=pid or expected_pid,
+                dodge_self_bar=True,
+            )
+            if re_err or (root and re_root != root):
+                st_err = re_err or "target_changed"
+                return self._record(
+                    "drag",
+                    VisualMouseResult(
+                        False, st_err, (sx0, sy0), target_hwnd=re_root, target_pid=re_pid,
+                        error=st_err,
+                        extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                    ),
+                )
 
         anchor = get_cursor_pos()
+        tag = self._mint_tag()
         abs_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE
-        nx0, ny0 = _normalize_virtual_desktop(int(x0), int(y0))
+        nx0, ny0 = _normalize_virtual_desktop(sx0, sy0)
         ax, ay = _normalize_virtual_desktop(anchor[0], anchor[1])
         held = False
-        restored = False
         yielded = False
         try:
-            s_d, err_d = self._send([_make_mouse_input(nx0, ny0, abs_flags), _make_mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN)])
-            if s_d != 2:
-                return self._record("drag", VisualMouseResult(False, "send_failed", (x0, y0), error=f"drag_down_failed:{err_d}"), MOUSEEVENTF_LEFTDOWN)
+            s_mv0, err_mv0 = self._send([_make_mouse_input(nx0, ny0, abs_flags, extra_info=tag)])
+            if s_mv0 != 1:
+                return self._record("drag", VisualMouseResult(False, "send_failed", (sx0, sy0), error=f"drag_move0_failed:{err_mv0}", extra={"delivery": "visual_sendinput", "extra_info": hex(tag)}), abs_flags)
+            if self.hover_settle_s > 0:
+                token.wait(self.hover_settle_s)
+            why0 = self._check_yield(token, base)
+            if why0:
+                yielded = True
+                return self._record("drag", VisualMouseResult(False, "yielded", (sx0, sy0), yielded=True, error=why0, extra={"delivery": "visual_sendinput", "extra_info": hex(tag)}), abs_flags)
+            s_d, err_d = self._send([_make_mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN, extra_info=tag)])
+            if s_d != 1:
+                return self._record("drag", VisualMouseResult(False, "send_failed", (sx0, sy0), error=f"drag_down_failed:{err_d}", extra={"delivery": "visual_sendinput", "extra_info": hex(tag)}), MOUSEEVENTF_LEFTDOWN)
             held = True
+            with self._lock:
+                self._held_buttons.add("left")
             n = max(4, min(30, int(steps)))
             for i in range(1, n + 1):
                 why = self._check_yield(token, base)
                 if why:
                     yielded = True
-                    return self._record("drag", VisualMouseResult(False, "yielded", (int(x0), int(y0)), yielded=True, error=why), MOUSEEVENTF_LEFTDOWN)
+                    return self._record(
+                        "drag",
+                        VisualMouseResult(False, "yielded", (sx0, sy0), target_hwnd=root, target_pid=pid, yielded=True, partial=True, error=why, extra={"delivery": "visual_sendinput", "extra_info": hex(tag), "partial": True}),
+                        MOUSEEVENTF_LEFTDOWN,
+                    )
                 t = i / n
-                cx = int(round(x0 + (x1 - x0) * t))
-                cy = int(round(y0 + (y1 - y0) * t))
+                cx = int(round(sx0 + (sx1 - sx0) * t))
+                cy = int(round(sy0 + (sy1 - sy0) * t))
                 self._last_overlay_xy = (cx, cy)
                 if self.on_point is not None:
                     try:
@@ -638,16 +1005,30 @@ class SkydiveVisualMouseDriver:
                     except Exception:
                         pass
                 nx, ny = _normalize_virtual_desktop(cx, cy)
-                self._send([_make_mouse_input(nx, ny, abs_flags)])
+                self._send([_make_mouse_input(nx, ny, abs_flags, extra_info=tag)])
                 token.wait(0.015)
-            return self._record("drag", VisualMouseResult(True, "dragged", (int(x1), int(y1)), target_hwnd=root, target_pid=pid, restored=self.restore_anchor, extra={"anchor": list(anchor)}), abs_flags | MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP)
+            return self._record(
+                "drag",
+                VisualMouseResult(
+                    True, "dragged", (sx1, sy1), target_hwnd=root, target_pid=pid,
+                    restored=self.restore_anchor,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": True, "extra_info": hex(tag), "anchor": list(anchor)},
+                ),
+                abs_flags | MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP,
+            )
         finally:
             if held:
-                tail = [_make_mouse_input(0, 0, MOUSEEVENTF_LEFTUP)]
-                if self.restore_anchor and not yielded:
-                    tail.append(_make_mouse_input(ax, ay, abs_flags))
-                    restored = True
-                self._send(tail)
+                with self._lock:
+                    self._held_buttons.discard("left")
+                try:
+                    self._send([_make_mouse_input(0, 0, MOUSEEVENTF_LEFTUP, extra_info=tag)])
+                    if self.restore_anchor and not yielded:
+                        if self.restore_delay_s > 0 and not token.is_set():
+                            token.wait(self.restore_delay_s)
+                        if not token.is_set() and self._check_yield(token, base) is None:
+                            self._send([_make_mouse_input(ax, ay, abs_flags, extra_info=tag)])
+                except Exception:
+                    pass
 
     def scroll_at(
         self,
@@ -657,34 +1038,126 @@ class SkydiveVisualMouseDriver:
         direction: str = "down",
         notches: int = 4,
         token: Any,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
     ) -> VisualMouseResult:
         check(token)
         tx, ty = int(x), int(y)
-        root, pid = _target_root_at(tx, ty)
-        if root and is_window_elevated(root, pid):
-            return self._record("scroll", VisualMouseResult(False, "elevated_blocked", (tx, ty), target_hwnd=root, target_pid=pid, error="目标窗口以管理员权限运行，Windows UIPI 拦截了滚动"))
+        root, pid, prep_err = self._resolve_and_prepare_target(
+            tx, ty, token=token, expected_hwnd=expected_hwnd, expected_pid=expected_pid
+        )
+        if prep_err:
+            err_msg = (
+                "目标窗口以管理员权限运行，Windows UIPI 拦截了滚动"
+                if prep_err == "elevated_blocked"
+                else prep_err
+            )
+            return self._record(
+                "scroll",
+                VisualMouseResult(
+                    False, prep_err, (tx, ty), target_hwnd=root, target_pid=pid,
+                    error=err_msg,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
+        if self._monitor_unhealthy():
+            return self._record(
+                "scroll",
+                VisualMouseResult(
+                    False, "input_monitor_unhealthy", (tx, ty), target_hwnd=root, target_pid=pid,
+                    error="低级输入钩子未就绪，已拒绝注入滚动",
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
         if not self._wait_initial_idle(token):
-            return self._record("scroll", VisualMouseResult(False, "yielded", (tx, ty), yielded=True, error="用户正在操作，已让位"))
+            return self._record(
+                "scroll",
+                VisualMouseResult(
+                    False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid,
+                    yielded=True, error="用户正在操作，已让位",
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
         base = self._physical_count()
         ok_m, why_m = self._animate_overlay_to(tx, ty, token=token, baseline_user_events=base, label="", state="hover")
         if not ok_m:
-            return self._record("scroll", VisualMouseResult(False, "yielded", (tx, ty), yielded=("user" in why_m), error=why_m))
+            return self._record(
+                "scroll",
+                VisualMouseResult(
+                    False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid,
+                    yielded=("user" in why_m or why_m == "frozen"), error=why_m,
+                    extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                ),
+            )
+        why_pre = self._check_yield(token, base)
+        if why_pre:
+            return self._record(
+                "scroll",
+                VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=True, error=why_pre, extra={"delivery": "visual_sendinput", "system_mouse_injected": False}),
+            )
+        if root or pid or expected_hwnd or expected_pid or self.get_exclude_hwnds is not None:
+            re_root, re_pid, re_err = self._resolve_and_prepare_target(
+                tx, ty,
+                token=token,
+                expected_hwnd=root or expected_hwnd,
+                expected_pid=pid or expected_pid,
+                dodge_self_bar=True,
+            )
+            if re_err or (root and re_root != root):
+                st_err = re_err or "target_changed"
+                return self._record(
+                    "scroll",
+                    VisualMouseResult(
+                        False, st_err, (tx, ty), target_hwnd=re_root, target_pid=re_pid,
+                        error=st_err,
+                        extra={"delivery": "visual_sendinput", "system_mouse_injected": False},
+                    ),
+                )
 
         anchor = get_cursor_pos()
+        tag = self._mint_tag()
         abs_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE
         nx, ny = _normalize_virtual_desktop(tx, ty)
         ax, ay = _normalize_virtual_desktop(anchor[0], anchor[1])
         delta = (WHEEL_DELTA * max(1, min(15, int(notches)))) * (1 if direction == "up" else -1)
-        batch = [
-            _make_mouse_input(nx, ny, abs_flags),
-            _make_mouse_input(0, 0, MOUSEEVENTF_WHEEL, mouse_data=delta),
-        ]
+
+        s_mv, err_mv = self._send([_make_mouse_input(nx, ny, abs_flags, extra_info=tag)])
+        if s_mv != 1:
+            return self._record("scroll", VisualMouseResult(False, "send_failed", (tx, ty), error=f"wheel_move_failed:{err_mv}", extra={"delivery": "visual_sendinput", "extra_info": hex(tag)}), abs_flags)
+        if self.hover_settle_s > 0:
+            token.wait(min(0.015, self.hover_settle_s))
+        why_w = self._check_yield(token, base)
+        if why_w:
+            return self._record("scroll", VisualMouseResult(False, "yielded", (tx, ty), target_hwnd=root, target_pid=pid, yielded=True, error=why_w, extra={"delivery": "visual_sendinput", "extra_info": hex(tag)}), MOUSEEVENTF_WHEEL)
+
+        s_wh, err_wh = self._send([_make_mouse_input(0, 0, MOUSEEVENTF_WHEEL, mouse_data=delta, extra_info=tag)])
+        if s_wh != 1:
+            return self._record("scroll", VisualMouseResult(False, "send_failed", (tx, ty), error=f"wheel_failed:{err_wh}", extra={"delivery": "visual_sendinput", "extra_info": hex(tag)}), MOUSEEVENTF_WHEEL)
+
+        restored = False
         if self.restore_anchor:
-            batch.append(_make_mouse_input(ax, ay, abs_flags))
-        s, err = self._send(batch)
-        if s < 2:
-            return self._record("scroll", VisualMouseResult(False, "send_failed", (tx, ty), error=f"wheel_failed:{err}"), MOUSEEVENTF_WHEEL)
-        return self._record("scroll", VisualMouseResult(True, "scrolled", (tx, ty), target_hwnd=root, target_pid=pid, restored=(self.restore_anchor and s == len(batch)), extra={"direction": direction, "notches": notches, "anchor": list(anchor)}), MOUSEEVENTF_WHEEL)
+            if self.restore_delay_s > 0:
+                token.wait(min(0.020, self.restore_delay_s))
+            if self._check_yield(token, base) is None:
+                s_rs, _ = self._send([_make_mouse_input(ax, ay, abs_flags, extra_info=tag)])
+                restored = (s_rs == 1)
+
+        return self._record(
+            "scroll",
+            VisualMouseResult(
+                True, "scrolled", (tx, ty), target_hwnd=root, target_pid=pid,
+                restored=restored,
+                extra={
+                    "delivery": "visual_sendinput",
+                    "system_mouse_injected": True,
+                    "extra_info": hex(tag),
+                    "direction": direction,
+                    "notches": notches,
+                    "anchor": list(anchor),
+                },
+            ),
+            MOUSEEVENTF_WHEEL,
+        )
 
 
 def extract_ocr_elements_with_xy(

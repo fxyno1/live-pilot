@@ -1051,6 +1051,22 @@ class TestVisualLoopGuardV065(unittest.TestCase):
             tr = brain.run_turn(utterance, threading.Event())
         return tr, vm, seen_msgs
 
+    def test_pointer_first_skips_tab_batch_and_replans_click(self):
+        before = self._mk_frame((235, 240, 230))
+        after = self._mk_frame((35, 40, 30))
+        tr, vm, seen = self._run_brain_with_frames(
+            "打开更新信息", [before, before, after],
+            [
+                ([{"id": "t", "function": {"name": "press_key", "arguments": {"key": "tab"}}},
+                  {"id": "e", "function": {"name": "press_key", "arguments": {"key": "enter"}}}], "", {}),
+                ([{"id": "c", "function": {"name": "click_at", "arguments": {"x": 215, "y": 150, "space": "desktop"}}}], "", {}),
+                ([{"id": "r", "function": {"name": "reply_user", "arguments": {"message": "已打开"}}}], "", {}),
+            ])
+        self.assertEqual(tr.steps[0]["status"], "input_nack")
+        self.assertIn("pointer_first", str(seen[1]))
+        self.assertIn("skipped", str(seen[1]))
+        vm.click_at.assert_called_once()
+
     def test_state_flip_ab_cycle_with_huge_visual_diff_intercepts_and_recovers_or_stops(self):
         # Exact reproduction of real Google Maps failure:
         # S0 (map) -> click right-bottom (2398,1431) -> S1 (street view, 100% pixel diff!)

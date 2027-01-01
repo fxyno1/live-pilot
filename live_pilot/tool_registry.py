@@ -15,8 +15,10 @@ Design guarantees:
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1259,14 +1261,30 @@ def build_default_tool_registry(
         if args.get("x") is not None and args.get("y") is not None:
             x, y = int(args["x"]), int(args["y"])
         else:
+            # Prefer active foreground work window center (excluding Pilot itself), then observed frame center.
+            x = y = None
             obs = getattr(state_tracker, "last_observed", None) if state_tracker is not None else None
-            if obs is not None and obs.width > 0 and obs.height > 0:
-                x = int(args["x"]) if args.get("x") is not None else (obs.origin_x + obs.width // 2)
-                y = int(args["y"]) if args.get("y") is not None else (obs.origin_y + obs.height // 2)
-            else:
-                fr = screen_agent.capture_fn()
-                x = int(args["x"]) if args.get("x") is not None else (fr.origin_x + fr.width // 2)
-                y = int(args["y"]) if args.get("y") is not None else (fr.origin_y + fr.height // 2)
+            try:
+                fg_info = get_foreground_focus_info() or {}
+                fg_h = int(fg_info.get("fg_hwnd") or 0)
+                excl = {int(h) for h in exclude_hwnds_getter() if h}
+                if fg_h and fg_h not in excl:
+                    rc = get_window_rect(fg_h)
+                    if rc and (rc[2] - rc[0]) >= 200 and (rc[3] - rc[1]) >= 200:
+                        cx = (rc[0] + rc[2]) // 2
+                        cy = (rc[1] + rc[3]) // 2
+                        if obs is None or (obs.origin_x <= cx < obs.origin_x + obs.width and obs.origin_y <= cy < obs.origin_y + obs.height):
+                            x, y = cx, cy
+            except Exception:
+                x = y = None
+            if x is None or y is None:
+                if obs is not None and obs.width > 0 and obs.height > 0:
+                    x = int(args["x"]) if args.get("x") is not None else (obs.origin_x + obs.width // 2)
+                    y = int(args["y"]) if args.get("y") is not None else (obs.origin_y + obs.height // 2)
+                else:
+                    fr = screen_agent.capture_fn()
+                    x = int(args["x"]) if args.get("x") is not None else (fr.origin_x + fr.width // 2)
+                    y = int(args["y"]) if args.get("y") is not None else (fr.origin_y + fr.height // 2)
         on_status("正在滚动")
         vres = visual_mouse.scroll_at(x, y, direction=direction, notches=notches, token=token)
         partial = (getattr(vres, "partial", False) is True) or (
@@ -1370,8 +1388,47 @@ def build_default_tool_registry(
     reg.register(ToolSpec("right_click", "Locate a visible target on screen and right-click it.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True, progress_label="正在右键"))
     reg.register(ToolSpec("open_context_menu", "Open a context menu by right-clicking a target.", {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}, lambda a, t: _run_screen_click("right_click", a, t), side_effect=True))
     reg.register(ToolSpec("scroll", "Scroll the active or targeted window up or down.", {"type": "object", "required": ["direction"], "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer"}}}, _h_scroll, side_effect=True, progress_label="正在滚动"))
-    reg.register(ToolSpec("scroll_at", "Move pointer over [x, y] and scroll up or down visually.", {"type": "object", "required": ["direction"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Wheel notches (1-12)."}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_scroll_at, side_effect=True, progress_label="正在滚动"))
-    reg.register(ToolSpec("drag", "Smoothly drag from [x0, y0] to [x1, y1] (yields & releases button immediately if user moves mouse).", {"type": "object", "required": ["x0", "y0", "x1", "y1"], "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}, "expected_frame_id": {"type": "integer"}, "expected_state_revision": {"type": "integer"}}}, _h_drag, side_effect=True, progress_label="正在拖拽"))
+    reg.register(ToolSpec(
+        "scroll_at",
+        "Scroll up or down over a target area. Omit x,y to scroll the active window center; when passing x,y, ALWAYS specify space='image' (shown thumbnail pixels) or space='desktop' (raw desktop pixels), or pass target_ref.",
+        {
+            "type": "object",
+            "required": ["direction"],
+            "properties": {
+                "target_ref": {"type": "string", "description": "Optional OCR ref from the latest frame to scroll over."},
+                "space": {"type": "string", "enum": ["desktop", "image"], "description": "Pixel space for x,y: image uses the shown thumbnail, desktop uses raw desktop pixels."},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "direction": {"type": "string", "enum": ["up", "down"]},
+                "notches": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Wheel notches (1-12)."},
+                "expected_frame_id": {"type": "integer"},
+                "expected_state_revision": {"type": "integer"},
+            },
+        },
+        _h_scroll_at,
+        side_effect=True,
+        progress_label="正在滚动",
+    ))
+    reg.register(ToolSpec(
+        "drag",
+        "Smoothly drag from [x0, y0] to [x1, y1] (specify space='image' for thumbnail pixels or 'desktop' for raw pixels; yields & releases immediately if user moves mouse).",
+        {
+            "type": "object",
+            "required": ["x0", "y0", "x1", "y1"],
+            "properties": {
+                "space": {"type": "string", "enum": ["desktop", "image"], "description": "Pixel space for x0,y0,x1,y1."},
+                "x0": {"type": "integer"},
+                "y0": {"type": "integer"},
+                "x1": {"type": "integer"},
+                "y1": {"type": "integer"},
+                "expected_frame_id": {"type": "integer"},
+                "expected_state_revision": {"type": "integer"},
+            },
+        },
+        _h_drag,
+        side_effect=True,
+        progress_label="正在拖拽",
+    ))
     def _h_draw_annotation(args: Dict[str, Any], token: Any) -> ToolResult:
         from .drawing_annotations import DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_TTL_S, build_annotation_spec
         kind = str(args.get("kind") or "ellipse").strip().lower()
@@ -1588,6 +1645,53 @@ def build_default_tool_registry(
         except Exception as exc:
             return (False, str(exc)[:80])
 
+    def _paced_edit(snap, rec, text, token):
+        """Opt-in visible typing into an empty, focused native multiline edit."""
+        child = int(rec.get("focus_hwnd") or 0)
+        if not child or child == snap.hwnd or not rec.get("uia_id"):
+            return None
+        api = ctypes.windll.user32
+        hwnd = ctypes.c_void_p(child)
+        name = ctypes.create_unicode_buffer(128)
+        api.GetClassNameW(hwnd, name, len(name))
+        if not name.value.lower().startswith("richedit"):
+            return None
+        style = api.GetWindowLongW(hwnd, -16)
+        if not style & 4 or style & (0x20 | 0x800):
+            return None
+        chars = text.replace("\r\n", "\n").replace("\r", "\n")
+        sent = 0
+        def stop(reason, uncertain=False):
+            return ToolResult(False, "partial_typed" if sent or uncertain else "input_nack",
+                              side_effect=bool(sent or uncertain), outcome_unknown=bool(sent or uncertain),
+                              data={"chars_sent": sent, "submitted": False}, error=reason)
+        def matches(prefix):
+            buf = ctypes.create_unicode_buffer(2 * len(prefix) + 4)
+            out = ctypes.c_size_t()
+            ok = api.SendMessageTimeoutW(hwnd, 0x000D, len(buf), ctypes.cast(buf, ctypes.c_void_p),
+                                         2, 300, ctypes.byref(out))
+            return ok and buf.value.replace("\r\n", "\n").replace("\r", "\n") == prefix
+        base = visual_mouse._physical_count()
+        for i, ch in enumerate(chars):
+            reason = visual_mouse._check_yield(token, base)
+            fg = get_foreground_focus_info()
+            if reason or fg.get("fg_hwnd") != snap.hwnd or fg.get("fg_pid") != snap.pid or fg.get("focus_hwnd") != child:
+                return stop(reason or "focus_changed")
+            if not matches(chars[:i]):
+                return stop("editor_not_empty_or_changed")
+            check(token)
+            ok, reason = _try_native_child_edit_write(child, "\r" if ch == "\n" else ch)
+            if not ok:
+                return stop(reason, True)
+            sent += 1
+            token.wait(0.22 if ch == "\n" else 0.086)
+        if not matches(chars):
+            return stop("readback_mismatch")
+        return ToolResult(True, "typed", verified=True, side_effect=True,
+                          data={"delivery": "paced_native_edit", "typed": True, "text": text,
+                                "submitted": False, "chars_sent": sent, "hwnd": snap.hwnd,
+                                "focus_hwnd": child, "recipient": rec})
+
     def _ensure_target_foreground_for_kbd(token: Any, *, expected_hwnd: int = 0) -> None:
         """If Pilot's own bar OR an empty Desktop Shell window holds focus, return focus to bound target
         without ever stealing focus from another active user application window!"""
@@ -1666,6 +1770,11 @@ def build_default_tool_registry(
                     data={"typed": False, "submitted": False, "hwnd": snap.hwnd, "recipient_before": rec_before},
                     error="检测到密码输入框，已拒绝自动写入",
                 )
+            if (os.getenv("LIVE_PILOT_VISIBLE_TYPING") == "1" and not as_draft
+                    and not clear_first and text and os.name == "nt"):
+                paced = _paced_edit(snap, rec_before, text, token)
+                if paced is not None:
+                    return paced
             set_fv = getattr(uia, "set_focused_value", None)
             # Chromium OmniboxViewViews inline-autocompletes stale history URLs onto ValuePattern.SetValue,
             # causing `actual != target` (e.g. appending `/search?q=...`). Route it via locked SendInput instead.

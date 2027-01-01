@@ -184,10 +184,11 @@ class SettingsDialog:
         opts = tk.Frame(self.win, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
         opts.pack(fill="x", pady=(sp(8), sp(6)), **pad)
         self.opts_frame = opts
-        tk.Label(
+        tk.Checkbutton(
             opts,
-            text="全屏独立指针直接向窗口投递操作，不移动系统鼠标",
-            bg=CARD_BG, fg=FG,
+            text="点击/滚动后将系统鼠标归位到原位置（Skydive 打标让位注入，动鼠标立即归还控制权）",
+            variable=self.anchor_var,
+            bg=CARD_BG, fg=FG, selectcolor=INPUT_BG, activebackground=CARD_BG, activeforeground=FG,
             font=(FONT, 8), anchor="w", wraplength=wrap_w, justify="left",
         ).pack(fill="x", padx=sp(10), pady=(sp(7), sp(2)))
         tk.Checkbutton(
@@ -272,6 +273,7 @@ class SettingsDialog:
             restore_anchor=bool(self.anchor_var.get()),
             thinking_mode=self.thinking_var.get() or "low",
             auto_observe_after_action=bool(self.auto_obs_var.get()),
+            asr_backend=self.current.asr_backend,
         )
 
     def _test_conn(self) -> None:

@@ -25,6 +25,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import math
+import os
 import queue
 import re
 import subprocess
@@ -65,7 +66,7 @@ from .session_logger import SessionLogger
 from .settings_dialog import SettingsDialog
 from .task_controller import UnifiedInputSubmitter
 from .tool_registry import CORE_TOOL_NAMES, ToolRegistry, build_default_tool_registry
-from .visual_mouse import IndependentVisualMouseDriver
+from .visual_mouse import SkydiveVisualMouseDriver
 
 TRANSPARENT_KEY = "#010203"
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -332,12 +333,13 @@ class SkydiveOverlayApp:
         )
         if self.use_agent_brain and self.brain_client is not None:
             self.state_tracker = DesktopStateTracker()
-            self.visual_mouse_driver: Optional[IndependentVisualMouseDriver] = (
-                IndependentVisualMouseDriver(
+            self.visual_mouse_driver: Optional[SkydiveVisualMouseDriver] = (
+                SkydiveVisualMouseDriver(
                     gate=self.gate,
                     input_monitor=self.input_monitor,
                     on_point=self._cb_point,
-                    direct_driver=self.direct_driver,
+                    idle_wait_s=0.75,
+                    restore_anchor=bool(self.settings.restore_anchor),
                     event_logger=self.session_logger,
                     get_exclude_hwnds=self._get_self_hwnds,
                     get_expected_target=self._get_expected_pointer_target,
@@ -383,6 +385,8 @@ class SkydiveOverlayApp:
                 "screen": [self.screen_w, self.screen_h],
                 "dpi_scale": round(self.dpi_scale, 3),
                 "visual_mouse": self.use_visual_mouse,
+                "pointer_driver": "skydive_sendinput" if self.use_visual_mouse else "none",
+                "restore_anchor": bool(self.settings.restore_anchor),
             })
 
         if start_esc_listener:
@@ -577,7 +581,7 @@ class SkydiveOverlayApp:
                     self._aa_cursor_ok = True
                     # Prewarm neutral pose cache once at init so first live motion frame has zero 4x SS hitch
                     try:
-                        scale0 = max(1.0, min(1.5, self.dpi_scale * 0.88))
+                        scale0 = max(1.25, min(1.85, self.dpi_scale * 1.2))
                         render_aa_cursor_bgra_cached(angle_rad=0.0, scale=scale0, click_ring_prog=None, ss=4)
                     except Exception:
                         pass
@@ -850,7 +854,7 @@ class SkydiveOverlayApp:
         if frame.click_ring_prog is None:
             self._click_ring_expiry = 0.0
         ix, iy = float(nx), float(ny)
-        scale = max(1.0, min(1.5, self.dpi_scale * 0.88))
+        scale = max(1.25, min(1.85, self.dpi_scale * 1.2))
         ring_prog = frame.click_ring_prog
 
         def _record_perf(render_ms: float, cache_hit: Optional[bool]) -> None:
@@ -1756,6 +1760,9 @@ class SkydiveOverlayApp:
         old_client = self.brain_client
         self.settings = new_settings
         self.brain_model = new_settings.active_model
+        vm = getattr(self, "visual_mouse_driver", None)
+        if vm is not None and hasattr(vm, "restore_anchor"):
+            vm.restore_anchor = bool(new_settings.restore_anchor)
         if self.use_agent_brain and self.brain is not None:
             new_client = create_brain_client(new_settings)
             self.brain_client = new_client
