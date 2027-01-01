@@ -10,11 +10,18 @@
 
 [Quick start](#quick-start) · [Share a test result](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-**“Search Wikipedia on the left for Mount Fuji and find the elevation in the article text. In Notepad on the right, introduce yourself, list three skills, include the elevation and source, then check the result.”**
+**“Search Wikipedia for Mount Fuji on the left. Find its elevation in the article. In Notepad on the right, type your introduction, three skills, the elevation and the source character by character. Leave the note unsaved.”**
 
-![Live Pilot searches Wikipedia, scrolls to the Mount Fuji infobox, then writes its introduction and findings in Notepad](docs/live-pilot-search.gif)
+![Live Pilot types its introduction one character at a time in Windows Notepad](docs/live-pilot-typing.gif)
 
-**Real-time recording · 37 seconds.** Chrome and Notepad were already open. With one text prompt, Live Pilot searched the article, switched windows and saved a note in 29.18 seconds. [What was verified and credits](docs/demo-credits.md) · [Short bilingual demo](docs/live-pilot-notepad.gif)
+**250 characters in 28 seconds.** This close-up comes from a real run with paced input enabled in a local development build. [Full recording](docs/live-pilot-search.gif) · [Recording notes and credits](docs/demo-credits.md)
+
+<details>
+<summary>Watch the full 59-second run from Wikipedia search to the final reply</summary>
+
+![Live Pilot searches Wikipedia, reads the article and types the findings in Notepad](docs/live-pilot-search.gif)
+
+</details>
 
 [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 

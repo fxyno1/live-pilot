@@ -1,12 +1,12 @@
 # Live Pilot demo / 演示说明
 
-The [full recording](live-pilot-search.gif) shows one uninterrupted run of a development build using DeepSeek Flash. Chrome and a blank Notepad document were open at the start. The recorder submitted one text prompt and captured both windows at normal speed, including the waits. The recording runs for 37.1 seconds, including time to read the prompt and the final response.
+The [full recording](live-pilot-search.gif) shows one continuous 59.43-second run with Chrome and a blank Notepad document already open. The recorder submitted one prompt. Live Pilot searched Wikipedia, scrolled, retried two blocked clicks by activating Notepad, and wrote the note. The [close-up](live-pilot-typing.gif) crops the same footage at normal speed.
 
-[完整录屏](live-pilot-search.gif)记录了开发版使用 DeepSeek Flash 的一次连续操作。录制前已打开 Chrome 和空白记事本。录制工具提交一条文字指令后原速记录两个窗口，包含等待、开头展示指令和末尾展示结果的时间，共 37.1 秒。
+[完整实录](live-pilot-search.gif)全长 59.43 秒。录制前已打开 Chrome 和空白记事本。录制工具提交一条指令，Live Pilot 自行搜索、滚动查阅，两次点击被遮挡后激活记事本，再写入笔记。[打字特写](live-pilot-typing.gif)取自同一次录屏，保留原速。
 
-**Verification.** The saved note matches the elevation in the first paragraph of the article shown on screen (3,776.24 m) and includes the source URL. Pilot attempted to read a different file path and that request was blocked. The automatic verifier marked the run as unverified. The saved file was checked separately after the run.
+**Input and verification.** The model supplied the text in one tool call. A local development build delivered it to Notepad character by character over 27.93 seconds. The recording shows 250 characters and the article’s elevation (3,776.24 m) and URL. The note was left unsaved as requested. Pilot marked the run unverified.
 
-**结果核对。** 笔记写入了画面中词条首段的海拔数值（3,776.24 米）和来源链接。Pilot 尝试回读时指定了错误的文件路径，读取被拦截，自动校验最终标记为未验证。录制结束后已另行读取保存的文件并核对内容。
+**输入与核对。** 模型一次提交完整文本，本地开发版在 27.93 秒内逐字写入记事本。画面显示共 250 个字符，海拔 3,776.24 米和来源链接与词条相符。按指令未保存。自动校验状态为未验证，以上核对依据为录屏。
 
 ## Sources / 画面来源
 
