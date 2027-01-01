@@ -10,11 +10,11 @@
 
 [快速开始](#快速开始) · [反馈一次试用结果](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-**“请点击空白记事本，用中英双语分行写一段简短的自我介绍，不保存。”**
+**“先用左侧维基搜索 Mount Fuji，查到海拔后，把自我介绍、三项能力、海拔和来源分行写进右侧空白记事本。”**
 
-![Live Pilot 在 Windows 记事本中点击、写下中英文自我介绍并回复](docs/live-pilot-notepad.gif)
+![Live Pilot 搜索富士山，滚动查阅维基百科，再切换到记事本写下自我介绍、三项能力、海拔和来源](docs/live-pilot-search.gif)
 
-*开发版原速实录。记事本已提前打开。Live Pilot 收到这条文字指令后，通过 DeepSeek Flash 自主选择操作、生成两行介绍并输入记事本。*
+录制前已打开 Chrome 和空白记事本。收到一条文字指令后，Live Pilot 通过 DeepSeek Flash 自主选择操作并撰写内容。开发版实测用时 26.5 秒，动图约 2 倍速播放，首尾停留方便阅读。[录制说明与署名](docs/demo-credits.md) · [双语自我介绍短版](docs/live-pilot-notepad.gif)
 
 [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 

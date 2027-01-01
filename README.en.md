@@ -10,11 +10,11 @@
 
 [Quick start](#quick-start) · [Share a test result](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
 
-**“Click in the blank Notepad window and introduce yourself in Chinese and English, one line each. Leave it unsaved.”**
+**“Search Wikipedia on the left for Mount Fuji. In the blank Notepad window on the right, introduce yourself, list three things you can do, and include the elevation and source.”**
 
-![Live Pilot clicks into Windows Notepad, writes a bilingual introduction and reports back](docs/live-pilot-notepad.gif)
+![Live Pilot searches Wikipedia, scrolls to the Mount Fuji infobox, then writes its introduction and findings in Notepad](docs/live-pilot-search.gif)
 
-*Real-time recording of a development build. Notepad was already open. DeepSeek Flash chose the actions and wrote both lines in response to one text prompt.*
+Chrome and Notepad were open before recording. From one text prompt, Live Pilot used DeepSeek Flash to choose the actions and write the note. The task took 26.5 seconds in this development build. Playback is about 2× with pauses at the start and end. [Recording notes and credits](docs/demo-credits.md) · [Short bilingual demo](docs/live-pilot-notepad.gif)
 
 [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 
