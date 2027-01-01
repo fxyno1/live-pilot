@@ -12,16 +12,9 @@
 
 **“Search Wikipedia for Mount Fuji on the left. Find its elevation in the article. In Notepad on the right, type your introduction, three skills, the elevation and the source character by character. Leave the note unsaved.”**
 
-![Live Pilot types its introduction one character at a time in Windows Notepad](docs/live-pilot-typing.gif)
-
-**250 characters in 28 seconds.** This close-up comes from a real run with paced input enabled in a local development build. [Full recording](docs/live-pilot-search.gif) · [Recording notes and credits](docs/demo-credits.md)
-
-<details>
-<summary>Watch the full 59-second run from Wikipedia search to the final reply</summary>
-
 ![Live Pilot searches Wikipedia, reads the article and types the findings in Notepad](docs/live-pilot-search.gif)
 
-</details>
+**59 seconds of real-time desktop footage.** Live Pilot searches Wikipedia for Mount Fuji, scrolls to find its elevation, then switches to Notepad and types its introduction, three skills, the elevation and the source character by character. [Typing close-up](docs/live-pilot-typing.gif) · [Recording notes and credits](docs/demo-credits.md)
 
 [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 

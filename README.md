@@ -12,16 +12,9 @@
 
 **“左侧维基搜 Mount Fuji 查正文海拔，右侧记事本逐字写自我介绍、三项能力、海拔和来源。不保存。”**
 
-![Live Pilot 在 Windows 记事本里逐字写下自我介绍、三项能力和查询结果](docs/live-pilot-typing.gif)
-
-**约 28 秒写完 250 个字符。** 这是从真机录屏中截取的记事本特写，录制时在本地开发版开启了逐字输入。[完整实录](docs/live-pilot-search.gif) · [录制说明与画面来源](docs/demo-credits.md)
-
-<details>
-<summary>展开看完整的 59 秒，从搜索维基百科到写完笔记并回复</summary>
-
 ![Live Pilot 搜索富士山、滚动查阅正文、切换窗口，再逐字输入笔记](docs/live-pilot-search.gif)
 
-</details>
+**59 秒真机实录，原速播放。** Live Pilot 在维基百科搜索 Mount Fuji，滚动查找海拔，再切换到记事本，逐字写下自我介绍、三项能力、海拔和来源。[打字特写](docs/live-pilot-typing.gif) · [录制说明与画面来源](docs/demo-credits.md)
 
 [语音输入](#语音输入) · [路径配置](#路径配置) · [工作原理](#工作原理) · [隐私与控制](#隐私与控制) · [开发与测试](#开发与测试) · [致谢](#致谢) · [许可证](#许可证)
 
