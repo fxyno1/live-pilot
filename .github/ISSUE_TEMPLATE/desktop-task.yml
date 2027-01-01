@@ -1,0 +1,27 @@
+name: Desktop task feedback / 桌面任务反馈
+description: Share one task that worked or failed / 记录一次成功或失败的操作
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove personal details, private screenshots and keys.
+        反馈将公开显示。请隐去个人信息、私密截图和密钥。
+  - type: input
+    id: command
+    attributes:
+      label: What did you ask? / 你的指令
+      placeholder: Bring my browser to the front / 把浏览器调到前台
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened? / 实际结果
+      description: Include the expected result and where Pilot stopped, if applicable. / 请说明预期结果，以及在哪一步停下。
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Windows version, app, model and input method / 系统、应用、模型与输入方式
+      placeholder: Windows 11, Edge, Ollama, text

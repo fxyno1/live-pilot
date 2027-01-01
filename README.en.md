@@ -4,11 +4,17 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-Control your Windows desktop by voice or text. Live Pilot inspects open windows and the screen, calls tools to carry out your instructions, and checks the result. A separate pointer on a transparent overlay shows you where Pilot is about to click.
+**A Windows desktop agent you can steer by voice or text.** Ask Live Pilot to bring a hidden window forward, point out a button, or click it and check what changed. Watch the pointer on the overlay and double-tap Esc to stop.
 
-**v0.6.8 · Windows · Python 3.12 · Experimental**
+**v0.6.8 · Windows · Python 3.12 · Experimental** · Ollama / OpenAI-compatible API
 
-[Quick start](#quick-start) · [Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
+[Quick start](#quick-start) · [Share a test result](https://github.com/fxyno1/live-pilot/issues/new?template=desktop-task.yml)
+
+![An illustrated example of the Pilot pointer selecting the sunset image](docs/pilot-demo.gif)
+
+*Illustration using the project’s pointer renderer. The example uses a mock gallery. Image-based tasks require a vision model.*
+
+[Voice input](#voice-input) · [Path configuration](#path-configuration) · [How it works](#how-it-works) · [Privacy and controls](#privacy-and-controls) · [Development and testing](#development-and-testing) · [Acknowledgments](#acknowledgments) · [License](#license)
 
 ## Try it out
 
